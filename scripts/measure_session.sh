@@ -5,7 +5,7 @@
 #
 # Configs: py (pandas), up-stock / up-patched (upstream CSV + DataFrames, env_upstream),
 #          up-wrapped (upstream, each package wrapped as a trait module: branch `wrapped`, env_wrapped),
-#          up-all (upstream under the test bed `all`: the facts system image, the depot of its own),
+#          up-all (upstream as it is on the changed Julia under --compile-by-facts=all: its own system image and caches),
 #          fk-stock / fk-patched / fk-image (the forks, env_forks; fk-image with the TraitWorld system image).
 # Julia runs in a real REPL on a pseudo-terminal (`script`), fed scripts/session.jl; $LOADS (e.g.
 # "OffsetArrays StatsBase Unitful") are loaded first, $LATE after the first part (before step 2_*).
@@ -20,7 +20,6 @@ PYENV=${PYENV:-/tmp/claude-1000/pyenv}
 STOCK=${STOCK:-$HOME/.julia/juliaup/julia-1.13.2+0.x64.linux.gnu/bin/julia}
 PATCHED=${PATCHED:-$ROOT/julia-1.13/julia}
 IMAGE=${IMAGE:-${TMPDIR:-/tmp}/systw/systw.so}
-FACTSIMAGE=$ROOT/julia-1.13/usr/lib/julia/facts/sys.so
 LOCK=${JULIA_LOCK:-/tmp/claude-1000/julia-review.lock}
 OUT=${TMPDIR:-/tmp}/forks_session; mkdir -p "$OUT"
 export JULIA_PKG_OFFLINE=true DATA=$PWD/data LINES=40 COLUMNS=120
@@ -54,7 +53,7 @@ for c in $CONFIGS; do
         up-stock) J=$STOCK; env=env_upstream; flags="" ;;
         up-patched) J=$PATCHED; env=env_upstream; flags="" ;;
         up-wrapped) J=$PATCHED; env=env_wrapped; flags="" ;;
-        up-all) J=$PATCHED; env=env_upstream; flags="-J $FACTSIMAGE" ;;
+        up-all) J=$PATCHED; env=env_upstream; flags="--compile-by-facts=all" ;;
         fk-stock) J=$STOCK; env=env_forks; flags="" ;;
         fk-patched) J=$PATCHED; env=env_forks; flags="" ;;
         fk-image) J=$PATCHED; env=env_forks; flags="-J $IMAGE" ;;
