@@ -18,9 +18,9 @@ CONFIGS=${2:-"py up-stock up-patched"}
 ROOT=${TW_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}
 PYENV=${PYENV:-/tmp/claude-1000/pyenv}
 STOCK=${STOCK:-$HOME/.julia/juliaup/julia-1.13.2+0.x64.linux.gnu/bin/julia}
-PATCHED=${PATCHED:-$ROOT/julia-1.13/julia}
+PATCHED=${PATCHED:-$ROOT/julia-next/julia}
 IMAGE=${IMAGE:-${TMPDIR:-/tmp}/systw/systw.so}
-LOCK=${JULIA_LOCK:-/tmp/claude-1000/julia-review.lock}
+LOCK=${JULIA_LOCK:-$ROOT/.jl-locks/forks.lock}; mkdir -p "$(dirname "$LOCK")"
 OUT=${TMPDIR:-/tmp}/forks_session; mkdir -p "$OUT"
 export JULIA_PKG_OFFLINE=true DATA=$PWD/data LINES=40 COLUMNS=120
 # The terminal's type is fixed: in a capable terminal (TERM=screen, xterm-…) the REPL computes hints as each

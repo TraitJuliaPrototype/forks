@@ -7,9 +7,9 @@
 #     scripts/check_session.sh [julia] [env]    (env: env_forks (default) or env_wrapped; one Julia job at a time)
 set -u
 cd "$(dirname "$0")/.."
-J=${1:-../julia-1.13/julia}
+J=${1:-../julia-next/julia}
 E=${2:-env_forks}
-LOCK=${JULIA_LOCK:-/tmp/claude-1000/julia-review.lock}
+LOCK=${JULIA_LOCK:-$(cd .. && pwd)/.jl-locks/forks.lock}; mkdir -p "$(dirname "$LOCK")"
 OUT=${TMPDIR:-/tmp}/forks_check; mkdir -p "$OUT"
 export DATA=$PWD/data JULIA_PKG_OFFLINE=true JULIA_NUM_PRECOMPILE_TASKS=4 JULIA_TW_VIEWCACHE=0 LINES=40 COLUMNS=120
 run() { flock "$LOCK" nice -n 19 timeout 1800 "$J" --startup-file=no "$@"; }

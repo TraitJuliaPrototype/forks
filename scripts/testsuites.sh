@@ -2,9 +2,9 @@
 # The upstream test suites of the forks, one at a time, niced, under the shared lock:
 #     scripts/testsuites.sh [julia] [pkgs] [tag]        logs to logs/<pkg>-<tag>.log
 cd "$(dirname "$0")/.."
-J=${1:-../julia-1.13/julia}
+J=${1:-../julia-next/julia}
 TAG=${3:-M6}
-LOCK=${JULIA_LOCK:-/tmp/claude-1000/julia-review.lock}
+LOCK=${JULIA_LOCK:-$(cd .. && pwd)/.jl-locks/forks.lock}; mkdir -p "$(dirname "$LOCK")"
 export JULIA_NUM_PRECOMPILE_TASKS=4 JULIA_TW_VIEWCACHE=0 JULIA_PKG_OFFLINE=true
 for p in ${2:-Tables CSV DataFrames}; do
     s=$(date +%s)
