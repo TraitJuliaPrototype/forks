@@ -604,9 +604,13 @@ function Base.sortperm(df::AbstractDataFrame, cols=All();
     if cols isa MultiColumnIndex && !(cols isa AbstractVector)
         cols = index(df)[cols]
     end
-    if !checkunique && alg === nothing && lt === isless && by === identity && order === Forward
+    if alg === nothing && lt === isless && by === identity && order === Forward
         perm = _sortperm_columns(df, cols, rev)
-        perm === nothing || return perm
+        if perm !== nothing
+            # (forks, W-191: the check on this path too, so the default keywords never reach the generic ordering)
+            checkunique && _perform_uniqueness_checks(df, cols, lt, by, order)
+            return perm
+        end
     end
     ord = ordering(df, cols, lt, by, rev, order)
     _alg = Sort.defalg(df, ord; alg=alg, cols=cols)

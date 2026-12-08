@@ -203,8 +203,11 @@ false
 function Base.allunique(df::AbstractDataFrame, cols=:)
     udf = _try_select_no_copy(df, cols)
     nrow(udf) == 0 && return true
-    return row_group_slots!(ntuple(i -> udf[!, i], ncol(udf)),
-                            Val(false), nothing, false, nothing, true)[1] == nrow(df)
+    # forks (W-191): the groups from per-column codes, as groupby makes them (`_group_rows!`): nothing is
+    # compiled per tuple of column types
+    groups = Vector{Int}(undef, nrow(udf))
+    ngroups, _ = _group_rows!(_dcolumns(udf), groups, false, false)
+    return ngroups == nrow(df)
 end
 
 # avoid invoking Base.allunique(f, iterator) introduced in Julia 1.11
