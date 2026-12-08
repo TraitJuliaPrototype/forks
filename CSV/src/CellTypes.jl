@@ -5,15 +5,21 @@
 # type, so a closed build splits the code a type value chooses over the members, as a Rust `match` over an
 # enum's variants (Arrow's and Polars' `DataType`); a session dispatches once per column as before. CSV declares
 # its own cell types a member (`ColumnParsers`, `CSVInlineStringsExt`); a cell type of the user's joins with
-# `@implement CSV.CellTypes.CellType Type{T} begin cellname(T) = :T end`, beside its `tryparse` method: the
-# declaration replaces finding a parser by reflection, which a closed build cannot answer.
+# `@implement CSV.CellTypes.CellType Type{T} begin cellname(T) = :T end`, beside its `tryparse` method, and states
+# which parser the reader calls (`cellparser`): the declaration replaces finding a parser by reflection, which a
+# closed build cannot answer.
 module CellTypes
 using TraitWorld
 @trait_module
-export CellType, cellname, TextType, textname
-"A cell type the reader parses or converts into, as a value; `cellname(T)` is its name."
+export CellType, cellname, cellparser, TextType, textname
+"""
+A cell type the reader parses or converts into, as a value; `cellname(T)` is its name. `cellparser(T)` says how a
+field's bytes parse into it: `:parsers`, by `Parsers.tryparse(T, buf, i, j)` on the bytes, or `:base` (the default),
+by `Base.tryparse(T, s)` on the field as a `String`.
+"""
 @trait CellType begin
     cellname(T::CellType)::Symbol
+    cellparser(T::CellType)::Symbol = :base
 end
 """
 A string type the reader converts text cells into, as a value: `String`, `Symbol`, CSV's own `DataString`, and

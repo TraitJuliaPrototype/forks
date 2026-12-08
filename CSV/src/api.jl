@@ -2985,7 +2985,7 @@ function _settleschema(p::Prepared, windowbytes::Int, plan::ColumnPlan, ntasks::
                                            windowbytes, plan, ntasks)
         outcome === :barequote && return nothing
         outcome === :done && return (types, allowmissing, maxlens, windows)
-        seed = Union{Nothing, CellType}[T for T in types]   # the wider Timestamp seed
+        seed = Union{Nothing, CellType}[types[q] for q in eachindex(types)]   # the wider Timestamp seed
     end
 end
 

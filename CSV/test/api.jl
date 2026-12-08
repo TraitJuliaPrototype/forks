@@ -65,6 +65,23 @@ struct APIThrowingScalar
 end
 Base.tryparse(::Type{APIThrowingScalar}, s::String) = error("custom parser failure")
 
+# A user's cell types join the reader's `CellType`, each naming its parser (forks, W-191: the reader holds a
+# column's cell type as a value of the trait, so a trimmed program knows every cell type it can parse into).
+using TraitWorld: @implement
+@implement CSV.CellTypes.CellType Type{APICustomScalar} begin
+    cellname(T) = :APICustomScalar
+end
+@implement CSV.CellTypes.CellType Type{APITaskScalar} begin
+    cellname(T) = :APITaskScalar
+end
+@implement CSV.CellTypes.CellType Type{APISpanScalar} begin
+    cellname(T) = :APISpanScalar
+    cellparser(T) = :parsers
+end
+@implement CSV.CellTypes.CellType Type{APIThrowingScalar} begin
+    cellname(T) = :APIThrowingScalar
+end
+
 # Keep the allocation probe in compiled function scope. Julia 1.10 can box the
 # UInt result when `@allocated` appears directly in a testset.
 function hashall(c)
@@ -494,7 +511,7 @@ end
     @test isequal(collect(spanfile.x),
                   Union{APISpanScalar, Missing}[APISpanScalar(1), missing, APISpanScalar(2)])
     @test length(A.problems(spanfile)) == 1
-    @test A._usesspanparser(APISpanScalar) && !A._usesspanparser(APICustomScalar)
+    @test CSV.CellTypes.cellparser(APISpanScalar) === :parsers && CSV.CellTypes.cellparser(APICustomScalar) === :base
     @test_throws ArgumentError A.File(IOBuffer("x\n1\n"); types=APIParseOnly)
     @test_throws ErrorException A.File(IOBuffer("x\n1\n"); types=APIThrowingScalar)
     missinglazy = A.lazy(IOBuffer("x\nvalue\n\n"); types=Missing,

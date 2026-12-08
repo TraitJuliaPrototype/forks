@@ -18,7 +18,7 @@ using TraitWorld
 @trait_module
 using Tables.ColumnCore: Column, nrows, cell, emptycells, TableSource
 using ..CellTypes: CellType, TextType
-import ..CellTypes: cellname, textname
+import ..CellTypes: cellname, cellparser, textname
 const _CSV = parentmodule(@__MODULE__)
 export CSVSource, rawsource, readfile, CSVColumn, parsecell!, parsecells!,
        TextColumn, textcolumn, settext!, rowtexttype, rowtext, filltext!, TextType, textname
@@ -156,6 +156,8 @@ for T in (Missing, String, _CSV.DataString, Symbol, Bool, Char, Int64, Int128, F
           Int8, Int16, Int32, UInt8, UInt16, UInt32, UInt64, Float16, Float32)
     @eval @implement CellType Type{$T} begin
         cellname(T) = $(QuoteNode(Symbol(T)))
+        # the parser asked once, while the package loads: a byte-span `Parsers.tryparse` of the type's own
+        cellparser(T) = $(QuoteNode(_CSV._hasspanparser(T) ? :parsers : :base))
     end
 end
 

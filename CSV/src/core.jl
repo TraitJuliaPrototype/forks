@@ -954,39 +954,15 @@ end
 end
 
 # User-defined scalar types. A type parses through `Parsers.tryparse` on the
-# field bytes when it defines that method (no copy), and otherwise through
-# `Base.tryparse` on a `String` made from the field bytes. A type with neither
-# method is rejected when the column plan is settled, so a column can never
-# come back all missing because no parser existed. A parser that throws
+# field bytes (no copy), or through `Base.tryparse` on a `String` made from the
+# field bytes, as its membership of `CellType` states (`cellparser`; forks,
+# W-191: not found by reflection when a column first needs it). A type that is
+# no member is rejected when the column plan is settled. A parser that throws
 # aborts the read: a `tryparse` method must return `nothing` for text it
-# cannot parse. The method lookup runs once per type: readers take the
-# published dictionary without a lock, and a miss publishes a new one.
-const _SPANPARSERS = Ref(Base.ImmutableDict{Type, Bool}())
-const _SPANPARSERS_LOCK = ReentrantLock()
-
-function _usesspanparser(::Type{T}) where {T}
-    r = get(_SPANPARSERS[], T, nothing)
-    r === nothing || return r
-    return _registerspanparser(T)
-end
-
-@noinline function _registerspanparser(::Type{T}) where {T}
-    lock(_SPANPARSERS_LOCK)
-    try
-        d = _SPANPARSERS[]
-        cached = get(d, T, nothing)
-        cached === nothing || return cached
-        r = _hasspanparser(T)
-        _SPANPARSERS[] = Base.ImmutableDict(d, T => r)
-        return r
-    finally
-        unlock(_SPANPARSERS_LOCK)
-    end
-end
-
+# cannot parse.
 function parsevalue(::Type{T}, buf::Vector{UInt8}, i::Int, j::Int, ::ValueOpts) where {T}
-    return _usesspanparser(T) ? _parsecustom(T, buf, i, j, Val(:parsers)) :
-                                _parsecustom(T, buf, i, j, Val(:base))
+    return CellTypes.cellparser(T) === :parsers ? _parsecustom(T, buf, i, j, Val(:parsers)) :
+                                                  _parsecustom(T, buf, i, j, Val(:base))
 end
 
 function _parsecustom(::Type{T}, buf::Vector{UInt8}, i::Int, j::Int, ::Val{:parsers}) where {T}
@@ -3387,15 +3363,12 @@ _isnarrow(::Type{T}) where {T} = _nativetype(T) !== T
 # Extensions register exact parsers for their scalar types (DataDecimals).
 _parseable(::Type) = false
 
-# A user-defined scalar type parses through `Parsers.tryparse` on the field
-# bytes when the type defines that method, and through `Base.tryparse` on a
-# `String` otherwise. Parsers has a fallback span method for every type, so
-# the check asks which method applies rather than whether one exists.
+# Whether a type has a byte-span `Parsers.tryparse` of its own (Parsers has a fallback span method for every
+# type, so the question is which method applies). Asked once, while CSV loads, for its own cell types'
+# `cellparser` (ColumnParsers); a user's cell type states its parser in its membership (W-191).
 const _PARSERS_SPAN_FALLBACK = which(Parsers.tryparse, Tuple{Type{Any}, Vector{UInt8}, Int, Int})
 _hasspanparser(::Type{T}) where {T} = hasmethod(Parsers.tryparse, Tuple{Type{T}, Vector{UInt8}, Int, Int}) &&
     which(Parsers.tryparse, Tuple{Type{T}, Vector{UInt8}, Int, Int}) !== _PARSERS_SPAN_FALLBACK
-_customparseable(::Type{T}) where {T} = isconcretetype(T) &&
-    (_hasspanparser(T) || hasmethod(Base.tryparse, Tuple{Type{T}, String}))
 
 # Dict keys can be an integer position, a name, or a regular expression. An
 # exact key takes precedence over a regular expression.
@@ -3446,21 +3419,15 @@ function _columndecision(::Type{T}) where {T}
         return ColumnDecision(String, requested, declaredmissing)
     end
     parsetype = _nativetype(requested)
-    parseable = parsetype === Missing ||
-                parsetype in (Int64, Int128, Float64, Bool, Char, Date, DateTime, Time,
-                              String, BigInt, BigFloat, Base.UUID) ||
-                parsetype <: Timestamp ||
-                _parseable(parsetype) ||
-                _customparseable(parsetype)
-    parseable || throw(ArgumentError(
+    # a cell type the reader parses into is a value of `CellType` (W-191): CSV's own are members; a user's joins
+    # by a declaration that names its parser, which a closed build reads where a session could find the parser by
+    # reflection
+    parsetype isa CellType || throw(ArgumentError(
         "unsupported column type $parsetype: define " *
         "Parsers.tryparse(::Type{$parsetype}, buf::AbstractVector{UInt8}, i::Int, j::Int) " *
-        "or Base.tryparse(::Type{$parsetype}, ::String)"))
-    # a cell type the reader parses into is a value of `CellType` (W-191): CSV's own are members; a user's joins
-    # by a declaration, which a closed build reads where a session could find the parser by reflection
-    parsetype isa CellType || throw(ArgumentError(
-        "column type $parsetype is not a cell type the reader knows: declare it with " *
-        "`@implement CSV.CellTypes.CellType Type{$parsetype} begin cellname(T) = :$parsetype end`"))
+        "or Base.tryparse(::Type{$parsetype}, ::String), and declare it a cell type: " *
+        "`@implement CSV.CellTypes.CellType Type{$parsetype} begin cellname(T) = :$parsetype; " *
+        "cellparser(T) = :parsers end` (`:base` for `Base.tryparse`, the default)"))
     resulttype = _isnarrow(requested) ? requested : nothing
     return ColumnDecision(parsetype, resulttype, declaredmissing)
 end
@@ -3889,7 +3856,7 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
     # `promo` register with an immediate hot re-parse on conflict. The unmasked
     # driver writes final columns directly; the masked driver stages and
     # stitches compactly.
-    promo = CellType[something(T) for T in seed]   # every selected column seeded, the others Missing
+    promo = CellType[something(seed[j]) for j in eachindex(seed)]   # every selected column seeded, the others Missing
     promolock = ReentrantLock()
     segments = Vector{Vector{Any}}(undef, nch)
     segtypes = Vector{Vector{CellType}}(undef, nch)
@@ -4343,7 +4310,12 @@ function directchunk!(ci::ChunkIndex, buf::Vector{UInt8}, d::Dialect, opts::Valu
             st[j] = Missing
             continue
         end
-        T, dest = lock(() -> (promo[j], finals[j]), promolock)
+        # (read under the lock without a tuple: a tuple holds a type value by its kind, `DataType`, and the
+        # cell type would no longer be known as a `CellType`; forks, W-191)
+        lock(promolock)
+        T = promo[j]
+        dest = finals[j]
+        unlock(promolock)
         attempts = 0
         lo = rowbase + 1
         hi = rowbase + min(n, reportlimit)
@@ -4378,17 +4350,19 @@ function directchunk!(ci::ChunkIndex, buf::Vector{UInt8}, d::Dialect, opts::Valu
             end
             sp = fieldspan(ci, conflict, j)::Tuple{Int, Int}
             detected = promote_kernel(T, detecttype(buf, sp[1], sp[2], _copts(colopts, opts, j)))
-            # single assignment: promoT is captured by the lock closure below,
-            # and a captured-and-reassigned local boxes
             promoT = detected === T ? String : detected
-            T, dest = lock(promolock) do
+            lock(promolock)
+            try
                 joined = _promotemapped(tm, promo[j], promoT)
                 if joined !== promo[j]
                     promo[j] = joined
                     finals[j] = _allocdirect(joined, ndata, buf, opts, d, j,
                                              unioncols[j])
                 end
-                (promo[j], finals[j])
+                T = promo[j]
+                dest = finals[j]
+            finally
+                unlock(promolock)
             end
         end
     end

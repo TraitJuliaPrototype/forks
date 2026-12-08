@@ -56,12 +56,12 @@ function settlebatchschema!(types::Vector{CellType}, buf, chunks, plan::ColumnPl
         # string type is checked as text
         checktype = requested && !_hasstringrequest(d) ?
                     something(accessparsetype(d), types[q]) : types[q]
-        T, sawmissing, maxlen = _settlecolumn(checktype, buf, chunks, j, columnopts(plan, j),
-                                              requested, allowmissing[q], maxlens[q])
-        allowmissing[q] = sawmissing
-        maxlens[q] = maxlen
+        st = _settlecolumn(checktype, buf, chunks, j, columnopts(plan, j),
+                           requested, allowmissing[q], maxlens[q])
+        allowmissing[q] = st.sawmissing
+        maxlens[q] = st.maxlen
         # the batch parses with the native (wide) parser; narrowing follows
-        requested || (types[q] = T)
+        requested || (types[q] = st.T)
     end
     if parallel && tasklimit > 1 && length(types) > 1
         _taskforeach(settle, eachindex(types), tasklimit)
@@ -76,18 +76,25 @@ end
 # microseconds can reject earlier fractions, so that transition starts over.
 # Each entry is monomorphic in `T`. The longest value
 # (in output bytes) settles an auto-width string request for the whole window.
+# Where one column's settling stands: its cell type, whether a cell was missing, the chunk and row it reached, the
+# longest value (forks, W-191: a struct, as a tuple would hold the cell type by its kind and lose the trait)
+struct _SettleState
+    T::CellType
+    sawmissing::Bool
+    k::Int
+    lr::Int
+    maxlen::Int
+end
 function _settlecolumn(::Type{T0}, buf, chunks, j::Int, opts::ValueOpts,
-                       requested::Bool, sawmissing::Bool, maxlen0::Int) where {T0}
-    T = T0
-    k, lr, maxlen = 1, 0, maxlen0
+                       requested::Bool, sawmissing::Bool, maxlen0::Int)::_SettleState where {T0}
+    st = _SettleState(T0, sawmissing, 1, 0, maxlen0)
     while true
-        T2, sawmissing, k, lr, maxlen = _settlecolumnfrom(T, buf, chunks, j, opts, requested,
-                                                          sawmissing, k, lr, maxlen)
-        T2 === T && return T, sawmissing, maxlen
-        if T === _TS_NS && T2 === _TS_US
-            k, lr = 1, 0
+        T = st.T
+        st = _settlecolumnfrom(T, buf, chunks, j, opts, requested, st.sawmissing, st.k, st.lr, st.maxlen)
+        st.T === T && return st
+        if T === _TS_NS && st.T === _TS_US
+            st = _SettleState(st.T, st.sawmissing, 1, 0, st.maxlen)
         end
-        T = T2
     end
 end
 
@@ -113,7 +120,7 @@ end
 
 function _settlecolumnfrom(::Type{T}, buf::Vector{UInt8}, chunks, j::Int, opts::ValueOpts,
                            requested::Bool, sawmissing::Bool, k::Int, lr::Int,
-                           maxlen::Int) where {T}
+                           maxlen::Int)::_SettleState where {T}
     scratch = _scratchfor(opts)
     @inbounds while k <= length(chunks)
         ci = chunks[k]
@@ -141,8 +148,8 @@ function _settlecolumnfrom(::Type{T}, buf::Vector{UInt8}, chunks, j::Int, opts::
             elseif T === Missing
                 # a present value under an all-missing seed: promote by detection
                 requested && (sawmissing = true)
-                requested || return (promote_kernel(Missing, detecttype(buf, pos, len, opts)),
-                                     sawmissing, k, lr, maxlen)
+                requested || return _SettleState(promote_kernel(Missing, detecttype(buf, pos, len, opts)),
+                                                 sawmissing, k, lr, maxlen)
             else
                 ok = false
                 if st == CELL_VALUE && clen > 0
@@ -154,7 +161,7 @@ function _settlecolumnfrom(::Type{T}, buf::Vector{UInt8}, chunks, j::Int, opts::
                     requested && (sawmissing = true)
                     if !requested
                         detected = promote_kernel(T, detecttype(buf, pos, len, opts))
-                        return (detected === T ? String : detected, sawmissing, k, lr, maxlen)
+                        return _SettleState(detected === T ? String : detected, sawmissing, k, lr, maxlen)
                     end
                 end
             end
@@ -163,7 +170,7 @@ function _settlecolumnfrom(::Type{T}, buf::Vector{UInt8}, chunks, j::Int, opts::
         k += 1
         lr = 0
     end
-    return T, sawmissing, k, lr, maxlen
+    return _SettleState(T, sawmissing, k, lr, maxlen)
 end
 
 # ---------------------------------------------------------------------------
