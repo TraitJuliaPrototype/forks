@@ -193,6 +193,29 @@ function fillfirst!(condf, outcol::AbstractVector, incol::AbstractVector,
     return outcol
 end
 
+function _agg2idx_map_helper(idx::Vector{Int}, idx_agg::Vector{Int})
+    agg2idx_map = fill(-1, length(idx))
+    aggj = 1
+    @inbounds for (j, idxj) in enumerate(idx)
+        while idx_agg[aggj] != idxj
+            aggj += 1
+            @assert aggj <= length(idx_agg)
+        end
+        agg2idx_map[j] = aggj
+    end
+    return agg2idx_map
+end
+
+struct TransformationResult
+    col_idx::Vector{Int} # index for a column
+    col::Column # computed value of a column (forks, W-191: kept typed by the trait)
+    name::Symbol # name of a column
+    optional::Bool # whether a column is allowed to be replaced in the future
+    metadatacol::Int # whether metadata should be propagated:
+                     # 0 if not
+                     # if greater than zero column number of metadata source
+end
+
 # forks (W-191): a spec's work returns its results as a value, recorded by the sequential postprocessing;
 # upstream returned a closure per spec, of a type each spec makes, which only a dispatch when it ran could call.
 # `kind` is how a result is recorded: `:replace` (it may replace an optional column of its name), `:noop` (the
@@ -239,29 +262,6 @@ function _record!(p::_PendingResults, seen_cols::Dict{Symbol, Tuple{Bool, Int}},
         end
     end
     return nothing
-end
-
-function _agg2idx_map_helper(idx::Vector{Int}, idx_agg::Vector{Int})
-    agg2idx_map = fill(-1, length(idx))
-    aggj = 1
-    @inbounds for (j, idxj) in enumerate(idx)
-        while idx_agg[aggj] != idxj
-            aggj += 1
-            @assert aggj <= length(idx_agg)
-        end
-        agg2idx_map[j] = aggj
-    end
-    return agg2idx_map
-end
-
-struct TransformationResult
-    col_idx::Vector{Int} # index for a column
-    col::Column # computed value of a column (forks, W-191: kept typed by the trait)
-    name::Symbol # name of a column
-    optional::Bool # whether a column is allowed to be replaced in the future
-    metadatacol::Int # whether metadata should be propagated:
-                     # 0 if not
-                     # if greater than zero column number of metadata source
 end
 
 # the transformation is an aggregation for which we have the fast path
