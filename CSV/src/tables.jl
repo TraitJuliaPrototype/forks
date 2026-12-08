@@ -31,7 +31,21 @@ Tables.schema(t::ParsedTable) =
 # type — an invalid cell that the parse will report and leave missing), and
 # `maxlens[q]` grows to the longest text value. All three carry from window to
 # window: they only grow. Columns are independent, so they validate in parallel.
-function settlebatchschema!(types::Vector{Type}, buf, chunks, plan::ColumnPlan,
+# one batch column's parse, in a barrier compiled for its cell type (W-191): `false` where a cell contradicts it
+function _batchcolumn!(::Type{T}, cols::Vector{Column}, q::Int, b, j::Int, ci, rowbase::Int, n::Int,
+                       clog::ProblemLog) where {T}
+    opts = columnopts(b.plan, j)
+    userprovided = b.plan.columns[j].parsetype !== nothing
+    col = allocatecolumn(T, n, b.buf, opts.e, b.d.cq)
+    conflict = T === Missing ?
+        parsecolchunk_missing(b.buf, ci, j, rowbase, opts, userprovided, clog, nothing, 0, n) :
+        parsecolchunk!(col, b.buf, ci, j, 0, opts, userprovided, clog, rowbase, nothing, 0, n)
+    conflict == 0 || return false
+    cols[q] = finalizecolumn(T, col, n, b.allowmissing[q]; tasklimit=1)
+    return true
+end
+
+function settlebatchschema!(types::Vector{CellType}, buf, chunks, plan::ColumnPlan,
                             maxlens::Vector{Int}, allowmissing::Vector{Bool};
                             parallel::Bool=false, tasklimit::Int=1)
     settle = q -> begin
@@ -166,7 +180,7 @@ struct Batches
     chunks::Vector{ChunkIndex}
     names::Vector{Symbol}
     plan::ColumnPlan
-    seedtypes::Vector{Type}
+    seedtypes::Vector{CellType}
     allowmissing::Vector{Bool}
     d::Dialect
     maxproblems::Int
@@ -196,22 +210,14 @@ function tryparsebatch(b::Batches, ci::ChunkIndex, n::Int,
     pending = PendingProblemLog(b.maxproblems)
     mergeproblems!(pending, log, 1)
 
-    cols = Vector{AbstractVector}(undef, ncols)
+    cols = Vector{Column}(undef, ncols)
     # The caller parses whole chunks in parallel, so this pass is serial: it
     # holds one chunk's predicate columns and releases them before the next.
     for q in 1:ncols
         j = b.plan.sources[q]
-        T = b.seedtypes[q]
-        opts = columnopts(b.plan, j)
-        userprovided = b.plan.columns[j].parsetype !== nothing
         clog = ProblemLog(b.maxproblems)
-        col = allocatecolumn(T, n, b.buf, opts.e, b.d.cq)
-        conflict = T === Missing ?
-            parsecolchunk_missing(b.buf, ci, j, rowbase, opts, userprovided, clog, nothing, 0, n) :
-            parsecolchunk!(col, b.buf, ci, j, 0, opts, userprovided, clog, rowbase, nothing, 0, n)
         # a cell that contradicts the sampled type: the caller parses the window
-        conflict == 0 || return nothing
-        cols[q] = finalizecolumn(T, col, n, b.allowmissing[q]; tasklimit=1)
+        _batchcolumn!(b.seedtypes[q], cols, q, b, j, ci, rowbase, n, clog) || return nothing
         mergeproblems!(pending, clog, 1)
     end
     # Workers release each column log as it completes. Rows already use source

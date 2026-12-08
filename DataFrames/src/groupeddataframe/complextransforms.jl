@@ -5,10 +5,10 @@ _ncol(df::AbstractDataFrame) = ncol(df)
 _ncol(x::Union{NamedTuple, DataFrameRow}) = length(x)
 _ncol(x::Tables.AbstractRow) = length(Tables.columnnames(x))
 
-function _combine_multicol((firstres,)::Ref{Any}, wfun::Ref{Any}, gd::GroupedDataFrame,
-                           wincols::Ref{Any}, threads::Bool)
-    @assert only(wfun) isa Base.Callable
-    @assert only(wincols) isa Union{Nothing, AbstractVector, Tuple, NamedTuple}
+Base.@nospecializeinfer function _combine_multicol(@nospecialize(firstres), @nospecialize(wfun), gd::GroupedDataFrame,
+                           @nospecialize(wincols), threads::Bool)
+    @assert wfun isa Base.Callable
+    @assert wincols isa Union{Nothing, AbstractVector, Tuple, NamedTuple}
     firstmulticol = firstres isa MULTI_COLS_TYPE
     if !(firstres isa Union{AbstractVecOrMat, AbstractDataFrame,
                             NamedTuple{<:Any, <:Tuple{Vararg{AbstractVector}}}})
@@ -17,13 +17,13 @@ function _combine_multicol((firstres,)::Ref{Any}, wfun::Ref{Any}, gd::GroupedDat
     else
         idx_agg = NOTHING_IDX_AGG
     end
-    return _combine_with_first(Ref{Any}(wrap(firstres)), wfun, gd, wincols,
+    return _combine_with_first(wrap(firstres), wfun, gd, wincols,
                                firstmulticol, idx_agg, threads)
 end
 
-function _combine_with_first((first,)::Ref{Any},
-                             (f,)::Ref{Any}, gd::GroupedDataFrame,
-                             (incols,)::Ref{Any},
+Base.@nospecializeinfer function _combine_with_first(@nospecialize(first),
+                             @nospecialize(f), gd::GroupedDataFrame,
+                             @nospecialize(incols),
                              firstmulticol::Bool, idx_agg::Vector{Int},
                              threads::Bool)
     @assert first isa Union{NamedTuple, DataFrameRow, AbstractDataFrame,
@@ -81,12 +81,12 @@ function _combine_with_first((first,)::Ref{Any},
                                                              f, gd, incols, targetcolnames,
                                                              firstcoltype(firstmulticol))
     else
-        outcols, finalcolnames = _combine_rows_with_first!(Ref{Any}(firstrow_local),
-                                                           Ref{Any}(initialcols),
-                                                           Ref{Any}(f),
+        outcols, finalcolnames = _combine_rows_with_first!(firstrow_local,
+                                                           initialcols,
+                                                           f,
                                                            gd,
-                                                           Ref{Any}(incols),
-                                                           Ref{Any}(targetcolnames),
+                                                           incols,
+                                                           targetcolnames,
                                                            firstmulticol,
                                                            threads)
     end
@@ -241,12 +241,12 @@ isthreadsafe(outcols::NTuple{<:Any, AbstractVector}, incols::AbstractVector) =
     isthreadsafe(outcols, (incols,))
 isthreadsafe(outcols::NTuple{<:Any, AbstractVector}, incols::Nothing) = true
 
-function _combine_rows_with_first!((firstrow,)::Ref{Any},
-                                   (outcols,)::Ref{Any},
-                                   (f,)::Ref{Any},
+Base.@nospecializeinfer function _combine_rows_with_first!(@nospecialize(firstrow),
+                                   @nospecialize(outcols),
+                                   @nospecialize(f),
                                    gd::GroupedDataFrame,
-                                   (incols,)::Ref{Any},
-                                   (colnames,)::Ref{Any},
+                                   @nospecialize(incols),
+                                   @nospecialize(colnames),
                                    firstmulticol::Bool,
                                    threads::Bool)
     @assert firstrow isa Union{NamedTuple, DataFrameRow, Tables.AbstractRow}

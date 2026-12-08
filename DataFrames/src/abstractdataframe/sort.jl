@@ -618,6 +618,9 @@ end
 # name or position: the columns refine a permutation from the last to the first, each in a
 # worker per column type (ColumnKernels.refine!). `nothing` for anything else (`order(...)`
 # clauses, `by`, `lt`), which takes upstream's path.
+# One column given by name or position, one direction: always this path, decided by the argument types.
+_sortperm_columns(df::AbstractDataFrame, col::ColumnIndex, rev::Bool)::Vector{Int} =
+    _refine_columns(df, Int[index(df)[col]], Bool[rev])
 function _sortperm_columns(df::AbstractDataFrame, cols, rev)
     if cols isa ColumnIndex
         cs = Int[index(df)[cols]]
@@ -629,9 +632,12 @@ function _sortperm_columns(df::AbstractDataFrame, cols, rev)
     isempty(cs) && return nothing
     revs = rev isa Bool ? fill(rev, length(cs)) : collect(Bool, rev)
     length(revs) == length(cs) || return nothing
+    return _refine_columns(df, cs, revs)
+end
+function _refine_columns(df::AbstractDataFrame, cs::Vector{Int}, revs::Vector{Bool})::Vector{Int}
     perm = collect(1:nrow(df))
     for k in length(cs):-1:1
-        refine!(perm, _dcolumn(df, cs[k]), revs[k])   # opened by the kernel's bound: a worker per column type (E-214)
+        refine!(perm, compiled_for(_dcolumn(df, cs[k])), revs[k])   # a worker per column type: the column handed over as its wrapper
     end
     return perm
 end

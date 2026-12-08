@@ -14,11 +14,16 @@ for any supported thread count.
 module CSV
 
 using Tables
+using Tables.ColumnCore: Column   # a parsed table's columns are kept typed by the trait (W-191)
 using TraitWorld: Dynamic   # the writer's fallback columns (write.jl, E-217)
-using TraitWorld: @trait_module
+using TraitWorld: @trait_module, compiled_for, unwrap
 # the reader's code compiled by facts (facts §6; E-303): a plain package's method at its own type then
 # invalidates none of it, as LaTeXStrings' `codeunits` and SentinelArrays' `eltype` did
 @trait_module bounded = false no_pirates = false
+
+# forks (W-191): the trait of the cell types the reader holds as values, before the code that holds them
+include("CellTypes.jl")
+using .CellTypes: CellType, TextType
 
 # These files form one `CSV` module. The split keeps each implementation area
 # small enough to read without adding private module boundaries.

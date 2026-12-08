@@ -23,8 +23,8 @@ function gen_groups(idx::Vector{Int})
     return groups
 end
 
-function _combine_prepare(gd::GroupedDataFrame,
-                          (cs,)::Ref{Any};
+Base.@nospecializeinfer function _combine_prepare(gd::GroupedDataFrame,
+                          @nospecialize(cs);
                           keepkeys::Bool, ungroup::Bool, copycols::Bool,
                           keeprows::Bool, renamecols::Bool,
                           threads::Bool)
@@ -39,22 +39,31 @@ function _combine_prepare(gd::GroupedDataFrame,
         throw(ArgumentError("keepkeys=false when ungroup=false is not allowed"))
     end
 
-    cs_vec = []
-    for p in cs
-        if p === nrow
-            push!(cs_vec, nrow => :nrow)
-        elseif p isa AbstractVecOrMat{<:Pair}
-            append!(cs_vec, p)
-        else !(p isa AbstractMatrix && isempty(p))
-            push!(cs_vec, p)
-        end
-    end
+    # forks (W-191): the specs kept as a tuple, each at its own type, where upstream gathered them in a vector of
+    # `Any`: a session still compiles this once (`@nospecialize`), a closed build for the program's specs
+    cs_vec = _spec_tuple(cs)
     return _combine_prepare_norm(gd, cs_vec, keepkeys, ungroup, copycols,
                                  keeprows, renamecols, threads)
 end
+# the specs of a call, as a tuple: `nrow` named, a vector of pairs spread
+Base.@nospecializeinfer _spec_tuple(@nospecialize(cs::Tuple)) =
+    isempty(cs) ? () : (_spec_items(first(cs))..., _spec_tuple(Base.tail(cs))...)
+Base.@nospecializeinfer _spec_items(@nospecialize(p)) =
+    p === nrow ? (nrow => :nrow,) : p isa AbstractVecOrMat{<:Pair} ? Tuple(p) : (p,)
+# the normalized specs, as a tuple, and whether each is optional (a column selected by position is)
+Base.@nospecializeinfer function _normalize_specs(gd::GroupedDataFrame, @nospecialize(cs_vec::Tuple), renamecols::Bool)
+    isempty(cs_vec) && return (), Bool[]
+    arg = normalize_selection(index(parent(gd)), make_pair_concrete(first(cs_vec)), renamecols)
+    rest, ropt = _normalize_specs(gd, Base.tail(cs_vec), renamecols)
+    if arg isa AbstractVector{Int}
+        items = Tuple(col_idx => identity => _names(gd)[col_idx] for col_idx in arg)
+        return (items..., rest...), vcat(fill(true, length(items)), ropt)
+    end
+    return (arg, rest...), vcat(false, ropt)
+end
 
-function _combine_prepare_norm(gd::GroupedDataFrame,
-                               cs_vec::Vector{Any},
+Base.@nospecializeinfer function _combine_prepare_norm(gd::GroupedDataFrame,
+                               @nospecialize(cs_vec::Tuple),
                                keepkeys::Bool, ungroup::Bool, copycols::Bool,
                                keeprows::Bool, renamecols::Bool,
                                threads::Bool)
@@ -65,20 +74,7 @@ function _combine_prepare_norm(gd::GroupedDataFrame,
                             "supported, use a vector $(collect(first(x))) instead"))
     end
 
-    cs_norm = []
-    optional_transform = Bool[]
-    for c in cs_vec
-        arg = normalize_selection(index(parent(gd)), make_pair_concrete(c), renamecols)
-        if arg isa AbstractVector{Int}
-            for col_idx in arg
-                push!(cs_norm, col_idx => identity => _names(gd)[col_idx])
-                push!(optional_transform, true)
-            end
-        else
-            push!(cs_norm, arg)
-            push!(optional_transform, false)
-        end
-    end
+    cs_norm, optional_transform = _normalize_specs(gd, cs_vec, renamecols)
 
     # cs_norm holds now either src => fun => dst or just fun
     # if optional_transform[i] is true then the transformation will be skipped
@@ -197,6 +193,54 @@ function fillfirst!(condf, outcol::AbstractVector, incol::AbstractVector,
     return outcol
 end
 
+# forks (W-191): a spec's work returns its results as a value, recorded by the sequential postprocessing;
+# upstream returned a closure per spec, of a type each spec makes, which only a dispatch when it ran could call.
+# `kind` is how a result is recorded: `:replace` (it may replace an optional column of its name), `:noop` (the
+# column moved without a transformation), `:multi` (several results; an optional spec leaves a seen name alone).
+struct _PendingResults
+    kind::Symbol
+    results::Vector{TransformationResult}
+    optional::Bool
+end
+function _record!(p::_PendingResults, seen_cols::Dict{Symbol, Tuple{Bool, Int}},
+                  trans_res::Vector{TransformationResult})
+    optional_i = p.optional
+    for tr in p.results
+        name = tr.name
+        if haskey(seen_cols, name)
+            optional, loc = seen_cols[name]
+            if p.kind === :replace
+                optional || throw(ArgumentError("duplicate output column name: :$name"))
+                @assert trans_res[loc].optional && trans_res[loc].name == name
+                trans_res[loc] = tr
+                seen_cols[name] = (optional_i, loc)
+            elseif p.kind === :noop
+                @assert trans_res[loc].name == name
+                if optional
+                    if !optional_i
+                        @assert trans_res[loc].optional
+                        trans_res[loc] = tr
+                        seen_cols[name] = (optional_i, loc)
+                    end
+                else
+                    # if optional_i is true, then we ignore processing this column
+                    optional_i || throw(ArgumentError("duplicate output column name: :$name"))
+                end
+            elseif !optional_i
+                # we have seen this col but it is not allowed to replace it
+                optional || throw(ArgumentError("duplicate output column name: :$name"))
+                @assert trans_res[loc].optional && trans_res[loc].name == name
+                trans_res[loc] = tr
+                seen_cols[name] = (optional_i, loc)
+            end
+        else
+            push!(trans_res, tr)
+            seen_cols[name] = (optional_i, length(trans_res))
+        end
+    end
+    return nothing
+end
+
 function _agg2idx_map_helper(idx::Vector{Int}, idx_agg::Vector{Int})
     agg2idx_map = fill(-1, length(idx))
     aggj = 1
@@ -212,7 +256,7 @@ end
 
 struct TransformationResult
     col_idx::Vector{Int} # index for a column
-    col::AbstractVector # computed value of a column
+    col::Column # computed value of a column (forks, W-191: kept typed by the trait)
     name::Symbol # name of a column
     optional::Bool # whether a column is allowed to be replaced in the future
     metadatacol::Int # whether metadata should be propagated:
@@ -221,7 +265,7 @@ struct TransformationResult
 end
 
 # the transformation is an aggregation for which we have the fast path
-function _combine_process_agg((cs_i,)::Ref{Any},
+Base.@nospecializeinfer function _combine_process_agg(@nospecialize(cs_i),
                               optional_i::Bool,
                               parentdf::AbstractDataFrame,
                               gd::GroupedDataFrame,
@@ -238,26 +282,18 @@ function _combine_process_agg((cs_i,)::Ref{Any},
     # forks: an aggregate whose result does not depend on the column's kind runs over the
     # cells (ColumnKernels.aggregate); maximum, minimum, first and last keep the column's kind
     # (`similar(incol)`) and stay upstream's
-    outcol = _cellaggregate(agg) ? aggregate(_dcolumn(parentdf, in_col_idx), agg, gd) : agg(incol, gd)
-
-    return function()
-        if haskey(seen_cols, out_col_name)
-            optional, loc = seen_cols[out_col_name]
-            # we have seen this col but it is not allowed to replace it
-            optional || throw(ArgumentError("duplicate output column name: :$out_col_name"))
-            @assert trans_res[loc].optional && trans_res[loc].name == out_col_name
-            trans_res[loc] = TransformationResult(idx_agg, outcol, out_col_name, optional_i,
-                                                  columnindex(parentdf, out_col_name) == in_col_idx ? in_col_idx : 0)
-            seen_cols[out_col_name] = (optional_i, loc)
-        else
-            push!(trans_res, TransformationResult(idx_agg, outcol, out_col_name, optional_i,
-                                                  columnindex(parentdf, out_col_name) == in_col_idx ? in_col_idx : 0))
-            seen_cols[out_col_name] = (optional_i, length(trans_res))
-        end
-    end
+    metacol = columnindex(parentdf, out_col_name) == in_col_idx ? in_col_idx : 0
+    # (the result made in a worker compiled per column type, and kept there at its own type, W-191)
+    tr = _cellaggregate(agg) ?
+        _aggresult(compiled_for(_dcolumn(parentdf, in_col_idx)), agg, gd, idx_agg, out_col_name, optional_i, metacol) :
+        TransformationResult(idx_agg, agg(incol, gd), out_col_name, optional_i, metacol)
+    return _PendingResults(:replace, TransformationResult[tr], optional_i)
 end
+_aggresult(c::Column, @nospecialize(agg), gd::GroupedDataFrame, idx_agg::Vector{Int}, out_col_name::Symbol,
+           optional_i::Bool, metacol::Int) =
+    TransformationResult(idx_agg, aggregate(c, agg, gd), out_col_name, optional_i, metacol)
 
-function _combine_process_groupindices((cs_i,)::Ref{Any},
+Base.@nospecializeinfer function _combine_process_groupindices(@nospecialize(cs_i),
                                        optional_i::Bool,
                                        parentdf::AbstractDataFrame,
                                        gd::GroupedDataFrame,
@@ -271,22 +307,11 @@ function _combine_process_groupindices((cs_i,)::Ref{Any},
     out_col_name = last(last(cs_i))
     outcol = 1:length(gd)
 
-    return function()
-        if haskey(seen_cols, out_col_name)
-            optional, loc = seen_cols[out_col_name]
-            # we have seen this col but it is not allowed to replace it
-            optional || throw(ArgumentError("duplicate output column name: :$out_col_name"))
-            @assert trans_res[loc].optional && trans_res[loc].name == out_col_name
-            trans_res[loc] = TransformationResult(idx_agg, outcol, out_col_name, optional_i, 0)
-            seen_cols[out_col_name] = (optional_i, loc)
-        else
-            push!(trans_res, TransformationResult(idx_agg, outcol, out_col_name, optional_i, 0))
-            seen_cols[out_col_name] = (optional_i, length(trans_res))
-        end
-    end
+    return _PendingResults(:replace, TransformationResult[TransformationResult(idx_agg, outcol, out_col_name, optional_i, 0)],
+                           optional_i)
 end
 
-function _combine_process_proprow((cs_i,)::Ref{Any},
+Base.@nospecializeinfer function _combine_process_proprow(@nospecialize(cs_i),
                                   optional_i::Bool,
                                   parentdf::AbstractDataFrame,
                                   gd::GroupedDataFrame,
@@ -316,19 +341,8 @@ function _combine_process_proprow((cs_i,)::Ref{Any},
         outcol2
     end
 
-    return function()
-        if haskey(seen_cols, out_col_name)
-            optional, loc = seen_cols[out_col_name]
-            # we have seen this col but it is not allowed to replace it
-            optional || throw(ArgumentError("duplicate output column name: :$out_col_name"))
-            @assert trans_res[loc].optional && trans_res[loc].name == out_col_name
-            trans_res[loc] = TransformationResult(idx_agg, outcol, out_col_name, optional_i, 0)
-            seen_cols[out_col_name] = (optional_i, loc)
-        else
-            push!(trans_res, TransformationResult(idx_agg, outcol, out_col_name, optional_i, 0))
-            seen_cols[out_col_name] = (optional_i, length(trans_res))
-        end
-    end
+    return _PendingResults(:replace, TransformationResult[TransformationResult(idx_agg, outcol, out_col_name, optional_i, 0)],
+                           optional_i)
 end
 
 # move one column without transforming it
@@ -345,33 +359,14 @@ function _combine_process_noop(cs_i::Pair{<:Union{Int, AbstractVector{Int}}, Pai
         throw(ArgumentError("Exactly one column can be transformed to one output column " *
                             "when using identity transformation"))
     end
-    outcol = parentdf[!, first(source_cols)]
-
-    return function()
-        if haskey(seen_cols, out_col_name)
-            optional, loc = seen_cols[out_col_name]
-            @assert trans_res[loc].name == out_col_name
-            if optional
-                if !optional_i
-                    @assert trans_res[loc].optional
-                    trans_res[loc] = TransformationResult(idx_keeprows, copycols ? copy(outcol) : outcol,
-                                                          out_col_name, optional_i, only(source_cols))
-                    seen_cols[out_col_name] = (optional_i, loc)
-                end
-            else
-                # if optional_i is true, then we ignore processing this column
-                optional_i || throw(ArgumentError("duplicate output column name: :$out_col_name"))
-            end
-        else
-            push!(trans_res, TransformationResult(idx_keeprows, copycols ? copy(outcol) : outcol,
-                                                  out_col_name, optional_i, only(source_cols)))
-            seen_cols[out_col_name] = (optional_i, length(trans_res))
-        end
-    end
+    outcol = _dcolumn(parentdf, first(source_cols))
+    return _PendingResults(:noop,
+        TransformationResult[TransformationResult(idx_keeprows, copycols ? Tables.ColumnCore.take(outcol, 1:nrows(outcol)) : outcol,
+                                                  out_col_name, optional_i, only(source_cols))], optional_i)
 end
 
 # perform a transformation taking SubDataFrame as an input
-function _combine_process_callable(wcs_i::Ref{Any},
+Base.@nospecializeinfer function _combine_process_callable(@nospecialize(wcs_i),
                                    optional_i::Bool,
                                    parentdf::AbstractDataFrame,
                                    gd::GroupedDataFrame,
@@ -379,11 +374,11 @@ function _combine_process_callable(wcs_i::Ref{Any},
                                    trans_res::Vector{TransformationResult},
                                    idx_agg::Ref{Vector{Int}},
                                    threads::Bool)
-    cs_i = only(wcs_i)
+    cs_i = wcs_i
     @assert cs_i isa Base.Callable
     firstres = length(gd) > 0 ? cs_i(gd[1]) : cs_i(similar(parentdf, 0))
-    idx, outcols, nms = _combine_multicol(Ref{Any}(firstres), wcs_i, gd,
-                                          Ref{Any}(nothing), threads)
+    idx, outcols, nms = _combine_multicol(firstres, wcs_i, gd,
+                                          nothing, threads)
 
     if !(firstres isa Union{AbstractVecOrMat, AbstractDataFrame,
                             NamedTuple{<:Any, <:Tuple{Vararg{AbstractVector}}}})
@@ -399,45 +394,25 @@ function _combine_process_callable(wcs_i::Ref{Any},
         end
     end
     @assert length(outcols) == length(nms)
-    idx_local = idx
-    return function()
-        for j in eachindex(outcols)
-            outcol = outcols[j]
-            out_col_name = nms[j]
-            if haskey(seen_cols, out_col_name)
-                optional, loc = seen_cols[out_col_name]
-                # if column was seen and it is optional now ignore it
-                if !optional_i
-                    optional, loc = seen_cols[out_col_name]
-                    # we have seen this col but it is not allowed to replace it
-                    optional || throw(ArgumentError("duplicate output column name: :$out_col_name"))
-                    @assert trans_res[loc].optional && trans_res[loc].name == out_col_name
-                    trans_res[loc] = TransformationResult(idx_local, outcol, out_col_name, optional_i, 0)
-                    seen_cols[out_col_name] = (optional_i, loc)
-                end
-            else
-                push!(trans_res, TransformationResult(idx_local, outcol, out_col_name, optional_i, 0))
-                seen_cols[out_col_name] = (optional_i, length(trans_res))
-            end
-        end
-    end
+    return _PendingResults(:multi, TransformationResult[TransformationResult(idx, outcols[j], nms[j], optional_i, 0)
+                                                        for j in eachindex(outcols)], optional_i)
 end
 
 # perform a transformation specified using the Pair notation with a single output column
-function _combine_process_pair_symbol(optional_i::Bool,
+Base.@nospecializeinfer function _combine_process_pair_symbol(optional_i::Bool,
                                       gd::GroupedDataFrame,
                                       seen_cols::Dict{Symbol, Tuple{Bool, Int}},
                                       trans_res::Vector{TransformationResult},
                                       idx_agg::Ref{Vector{Int}},
                                       out_col_name::Symbol,
                                       firstmulticol::Bool,
-                                      (firstres,)::Ref{Any},
-                                      wfun::Ref{Any},
-                                      wincols::Ref{Any},
+                                      @nospecialize(firstres),
+                                      @nospecialize(wfun),
+                                      @nospecialize(wincols),
                                       threads::Bool,
-                                      (source_cols,)::Ref{Any})
-    @assert only(wfun) isa Base.Callable
-    @assert only(wincols) isa Union{Tuple, NamedTuple}
+                                      @nospecialize(source_cols))
+    @assert wfun isa Base.Callable
+    @assert wincols isa Union{Tuple, NamedTuple}
 
     if firstmulticol
         throw(ArgumentError("a single value or vector result is required " *
@@ -460,7 +435,7 @@ function _combine_process_pair_symbol(optional_i::Bool,
     # the last argument passed to _combine_with_first informs it about precomputed
     # idx. Currently we do it only for single-row return values otherwise we pass
     # NOTHING_IDX_AGG to signal that idx has to be computed in _combine_with_first
-    idx, outcols, _ = _combine_with_first(Ref{Any}(wrap(firstres)), wfun, gd, wincols,
+    idx, outcols, _ = _combine_with_first(wrap(firstres), wfun, gd, wincols,
                                           firstmulticol,
                                           firstres isa AbstractVector ? NOTHING_IDX_AGG : idx_agg[],
                                           threads)
@@ -470,28 +445,14 @@ function _combine_process_pair_symbol(optional_i::Bool,
     metacol = if (source_cols isa Int ||
         (source_cols isa AbstractVector{Int} && length(source_cols) == 1)) &&
        (only(source_cols) == columnindex(parent(gd), out_col_name) ||
-        only(wfun) === identity || only(wfun) === copy)
+        wfun === identity || wfun === copy)
         only(source_cols)
     else
         0
     end
 
-    return function()
-        if haskey(seen_cols, out_col_name)
-            # if column was seen and it is optional now ignore it
-            if !optional_i
-                optional, loc = seen_cols[out_col_name]
-                # we have seen this col but it is not allowed to replace it
-                optional || throw(ArgumentError("duplicate output column name: :$out_col_name"))
-                @assert trans_res[loc].optional && trans_res[loc].name == out_col_name
-                trans_res[loc] = TransformationResult(idx, outcol, out_col_name, optional_i, metacol)
-                seen_cols[out_col_name] = (optional_i, loc)
-            end
-        else
-            push!(trans_res, TransformationResult(idx, outcol, out_col_name, optional_i, metacol))
-            seen_cols[out_col_name] = (optional_i, length(trans_res))
-        end
-    end
+    return _PendingResults(:multi, TransformationResult[TransformationResult(idx, outcol, out_col_name, optional_i, metacol)],
+                           optional_i)
 end
 
 @noinline function expand_res_astable(res, kp1, emptyres::Bool)
@@ -512,22 +473,22 @@ end
 end
 
 # perform a transformation specified using the Pair notation with multiple output columns
-function _combine_process_pair_astable(optional_i::Bool,
+Base.@nospecializeinfer function _combine_process_pair_astable(optional_i::Bool,
                                        gd::GroupedDataFrame,
                                        seen_cols::Dict{Symbol, Tuple{Bool, Int}},
                                        trans_res::Vector{TransformationResult},
                                        idx_agg::Ref{Vector{Int}},
                                        out_col_name::Union{Type{AsTable}, AbstractVector{Symbol}},
                                        firstmulticol::Bool,
-                                       (firstres,)::Ref{Any},
-                                       wfun::Ref{Any},
-                                       wincols::Ref{Any},
+                                       @nospecialize(firstres),
+                                       @nospecialize(wfun),
+                                       @nospecialize(wincols),
                                        threads::Bool)
-    fun = only(wfun)
+    fun = wfun
     @assert fun isa Base.Callable
-    @assert only(wincols) isa Union{Tuple, NamedTuple}
+    @assert wincols isa Union{Tuple, NamedTuple}
     if firstres isa AbstractVector
-        idx, outcol_vec, _ = _combine_with_first(Ref{Any}(wrap(firstres)), wfun, gd, wincols,
+        idx, outcol_vec, _ = _combine_with_first(wrap(firstres), wfun, gd, wincols,
                                                  firstmulticol, NOTHING_IDX_AGG, threads)
         @assert length(outcol_vec) == 1
         res = outcol_vec[1]
@@ -546,7 +507,7 @@ function _combine_process_pair_astable(optional_i::Bool,
             oldfun = fun
             fun = (x...) -> Tables.columntable(oldfun(x...))
         end
-        idx, outcols, nms = _combine_multicol(Ref{Any}(firstres), Ref{Any}(fun), gd,
+        idx, outcols, nms = _combine_multicol(firstres, fun, gd,
                                               wincols, threads)
         if !(firstres isa Union{AbstractVecOrMat, AbstractDataFrame,
              NamedTuple{<:Any, <:Tuple{Vararg{AbstractVector}}}})
@@ -572,34 +533,12 @@ function _combine_process_pair_astable(optional_i::Bool,
             nms = out_col_name
         end
     end
-    outcols_local = outcols
-    nms_local = nms
-    idx_local = idx
-    return function()
-        for j in eachindex(outcols_local)
-            outcol = outcols_local[j]
-            out_col_name_j = nms_local[j]
-            if haskey(seen_cols, out_col_name_j)
-                optional, loc = seen_cols[out_col_name_j]
-                # if column was seen and it is optional now ignore it
-                if !optional_i
-                    optional, loc = seen_cols[out_col_name_j]
-                    # we have seen this col but it is not allowed to replace it
-                    optional || throw(ArgumentError("duplicate output column name: :$out_col_name_j"))
-                    @assert trans_res[loc].optional && trans_res[loc].name == out_col_name_j
-                    trans_res[loc] = TransformationResult(idx_local, outcol, out_col_name_j, optional_i, 0)
-                    seen_cols[out_col_name_j] = (optional_i, loc)
-                end
-            else
-                push!(trans_res, TransformationResult(idx_local, outcol, out_col_name_j, optional_i, 0))
-                seen_cols[out_col_name_j] = (optional_i, length(trans_res))
-            end
-        end
-    end
+    return _PendingResults(:multi, TransformationResult[TransformationResult(idx, outcols[j], nms[j], optional_i, 0)
+                                                        for j in eachindex(outcols)], optional_i)
 end
 
 # helper function allowing us to identify groupindices and proprow transforms
-function isspecialtransform((cs_i,)::Ref{Any})
+Base.@nospecializeinfer function isspecialtransform(@nospecialize(cs_i))
     cs_i isa Pair || return false
     (first(cs_i) isa Vector{Int} && isempty(first(cs_i))) || return false
     fun = first(last(cs_i))
@@ -611,7 +550,7 @@ end
 # perform a transformation specified using the Pair notation
 # cs_i is a Pair that has many possible forms so this function is used to dispatch
 # to an appropriate more specialized function
-function _combine_process_pair((cs_i,)::Ref{Any},
+Base.@nospecializeinfer function _combine_process_pair(@nospecialize(cs_i),
                                optional_i::Bool,
                                parentdf::AbstractDataFrame,
                                gd::GroupedDataFrame,
@@ -641,13 +580,13 @@ function _combine_process_pair((cs_i,)::Ref{Any},
 
     if out_col_name isa Symbol
         return _combine_process_pair_symbol(optional_i, gd, seen_cols, trans_res, idx_agg,
-                                            out_col_name, firstmulticol, Ref{Any}(firstres),
-                                            Ref{Any}(fun), Ref{Any}(incols), threads, Ref{Any}(source_cols))
+                                            out_col_name, firstmulticol, firstres,
+                                            fun, incols, threads, source_cols)
     end
     if out_col_name == AsTable || out_col_name isa AbstractVector{Symbol}
         return _combine_process_pair_astable(optional_i, gd, seen_cols, trans_res, idx_agg,
-                                             out_col_name, firstmulticol, Ref{Any}(firstres),
-                                             Ref{Any}(fun), Ref{Any}(incols), threads)
+                                             out_col_name, firstmulticol, firstres,
+                                             fun, incols, threads)
     end
     throw(ArgumentError("unsupported target column name specifier $out_col_name"))
 end
@@ -669,8 +608,8 @@ function prepare_idx_keeprows(idx::AbstractVector{<:Integer},
     return idx_keeprows
 end
 
-function _combine(gd::GroupedDataFrame,
-                  cs_norm::Vector{Any}, optional_transform::Vector{Bool},
+Base.@nospecializeinfer function _combine(gd::GroupedDataFrame,
+                  @nospecialize(cs_norm::Tuple), optional_transform::Vector{Bool},
                   copycols::Bool, keeprows::Bool, renamecols::Bool,
                   threads::Bool)
     if isempty(cs_norm)
@@ -694,13 +633,13 @@ function _combine(gd::GroupedDataFrame,
     end
 
     idx_agg = Ref(NOTHING_IDX_AGG)
-    if any(x -> isagg(x, gd) || isspecialtransform(Ref{Any}(x)), cs_norm)
+    if any(x -> isagg(x, gd) || isspecialtransform(x), cs_norm)
         # Compute indices of representative rows only once for all AbstractAggregates
         # or special transforms
         idx_agg[] = Vector{Int}(undef, length(gd))
         fillfirst!(nothing, idx_agg[], 1:length(gd.groups), gd)
     end
-    if length(gd) == 0 || !all(x -> isagg(x, gd) || isspecialtransform(Ref{Any}(x)), cs_norm)
+    if length(gd) == 0 || !all(x -> isagg(x, gd) || isspecialtransform(x), cs_norm)
         # Trigger computation of indices
         # This can speed up some aggregates that would not trigger this on their own
         @assert length(gd.idx) >= 0
@@ -712,7 +651,7 @@ function _combine(gd::GroupedDataFrame,
     # and if a given column can be replaced in the future
     seen_cols = Dict{Symbol, Tuple{Bool, Int}}()
 
-    tasks = similar(cs_norm, Task)
+    tasks = Vector{Task}(undef, length(cs_norm))
 
     parentdf = parent(gd)
     # Operations are run in separate tasks, except two parts:
@@ -724,7 +663,7 @@ function _combine(gd::GroupedDataFrame,
         cs_i = cs_norm[i]
         optional_i = optional_transform[i]
         tasks[i] = @spawn_or_run_task threads if length(gd) > 0 && isagg(cs_i, gd)
-            _combine_process_agg(Ref{Any}(cs_i), optional_i, parentdf, gd,
+            _combine_process_agg(cs_i, optional_i, parentdf, gd,
                                  seen_cols, trans_res, idx_agg[])
         elseif keeprows && cs_i isa Pair && first(last(cs_i)) === identity &&
                !(first(cs_i) isa AsTable) && (last(last(cs_i)) isa Symbol)
@@ -733,20 +672,20 @@ function _combine(gd::GroupedDataFrame,
             _combine_process_noop(cs_i, optional_i, parentdf,
                                   seen_cols, trans_res, idx_keeprows, copycols)
         elseif cs_i isa Base.Callable
-            _combine_process_callable(Ref{Any}(cs_i), optional_i, parentdf, gd,
+            _combine_process_callable(cs_i, optional_i, parentdf, gd,
                                       seen_cols, trans_res, idx_agg, threads)
         else
             @assert cs_i isa Pair
             if first(cs_i) isa Vector{Int} && isempty(first(cs_i)) &&
                first(last(cs_i)) === groupindices
-                _combine_process_groupindices(Ref{Any}(cs_i), optional_i, parentdf, gd,
+                _combine_process_groupindices(cs_i, optional_i, parentdf, gd,
                                               seen_cols, trans_res, idx_agg[])
             elseif first(cs_i) isa Vector{Int} && isempty(first(cs_i)) &&
                    first(last(cs_i)) === proprow
-                _combine_process_proprow(Ref{Any}(cs_i), optional_i, parentdf, gd,
+                _combine_process_proprow(cs_i, optional_i, parentdf, gd,
                                          seen_cols, trans_res, idx_agg[])
             else
-                _combine_process_pair(Ref{Any}(cs_i), optional_i, parentdf, gd,
+                _combine_process_pair(cs_i, optional_i, parentdf, gd,
                                       seen_cols, trans_res, idx_agg, threads)
             end
         end
@@ -768,8 +707,7 @@ function _combine(gd::GroupedDataFrame,
     # Post-processing has to be run sequentially
     # since the order of operations determines that of columns
     for t in tasks
-        postprocessf = fetch(t)
-        postprocessf()
+        _record!(fetch(t)::_PendingResults, seen_cols, trans_res)
     end
 
     isempty(trans_res) && return Int[], DataFrame(), Int[]
@@ -790,7 +728,7 @@ function _combine(gd::GroupedDataFrame,
                     if isnothing(agg2idx_map)
                         agg2idx_map = _agg2idx_map_helper(idx, idx_agg[])
                     end
-                    trans_res[i] = TransformationResult(idx_agg[], trans_res[i].col[agg2idx_map],
+                    trans_res[i] = TransformationResult(idx_agg[], Tables.ColumnCore.take(trans_res[i].col, agg2idx_map),
                                                         trans_res[i].name, trans_res[i].optional,
                                                         trans_res[i].metadatacol)
                 elseif idx != trans_res[i].col_idx
@@ -810,12 +748,12 @@ function _combine(gd::GroupedDataFrame,
 
     @sync for i in eachindex(trans_res)
         let i=i
-            @spawn_or_run threads reorder_cols!(trans_res, i, trans_res[i].col, trans_res[i].col_idx,
+            @spawn_or_run threads reorder_cols!(trans_res, i, compiled_for(trans_res[i].col), trans_res[i].col_idx,
                                                 keeprows, idx_keeprows, gd)
         end
     end
 
-    outcols = AbstractVector[x.col for x in trans_res]
+    outcols = Column[x.col for x in trans_res]
     nms = Symbol[x.name for x in trans_res]
     metacols = Int[x.metadatacol for x in trans_res]
     # this check is redundant given we check idx above
@@ -824,9 +762,11 @@ function _combine(gd::GroupedDataFrame,
     return idx, DataFrame(outcols, nms, copycols=false), metacols
 end
 
+# (a worker per column type: the column handed over as its wrapper, the reordered column kept there, W-191)
 function reorder_cols!(trans_res::Vector{TransformationResult}, i::Integer,
-                       col::AbstractVector, col_idx::Vector{Int}, keeprows::Bool,
+                       wcol::Column, col_idx::Vector{Int}, keeprows::Bool,
                        idx_keeprows::Vector{Int}, gd::GroupedDataFrame)
+    col = unwrap(wcol)
     if keeprows && col_idx !== idx_keeprows # we need to reorder the column
         newcol = similar(col)
         # we can probably make it more efficient, but I leave it as an optimization for the future
@@ -866,7 +806,7 @@ combine(gd::GroupedDataFrame,
                                   AbstractVecOrMat}...);
         keepkeys::Bool=true, ungroup::Bool=true, renamecols::Bool=true,
         threads::Bool=true) =
-    _combine_prepare(gd, Ref{Any}(map(x -> broadcast_pair(parent(gd), x), args)),
+    _combine_prepare(gd, map(x -> broadcast_pair(parent(gd), x), args),
                      keepkeys=keepkeys, ungroup=ungroup,
                      copycols=true, keeprows=false, renamecols=renamecols,
                      threads=threads)
@@ -896,7 +836,7 @@ function select(gd::GroupedDataFrame, @nospecialize(args::Union{Pair, Base.Calla
                                                                 MultiColumnIndex, AbstractVecOrMat}...);
                 copycols::Bool=true, keepkeys::Bool=true, ungroup::Bool=true, renamecols::Bool=true,
                 threads::Bool=true)
-    res = _combine_prepare(gd, Ref{Any}(map(x -> broadcast_pair(parent(gd), x), args)),
+    res = _combine_prepare(gd, map(x -> broadcast_pair(parent(gd), x), args),
                            copycols=copycols, keepkeys=keepkeys,
                            ungroup=ungroup, keeprows=true, renamecols=renamecols,
                            threads=threads)

@@ -24,6 +24,7 @@ module CSVInlineStringsExt
 using CSV, InlineStrings
 using TraitWorld: @implement
 using CSV.ColumnParsers: TextColumn
+using CSV.CellTypes: CellType, TextType
 
 const _WIDTHS = (String1, String3, String7, String15, String31, String63, String127, String255)
 
@@ -89,6 +90,15 @@ for S in (_WIDTHS..., InlineString), V in (Vector{S}, Vector{Union{S, Missing}})
         settext!(c, i, x) = (@inbounds c[i] = x === missing ? missing : _inl($S, x); nothing)
         rowtexttype(c) = _rowtype($S)
         rowtext(c, x) = _rowcell($S, x)
+    end
+end
+# each InlineString type a string type the reader converts into, as a value (CSV's `TextType`)
+for S in (_WIDTHS..., InlineString)
+    @eval @implement TextType Type{$S} begin
+        textname(S) = $(QuoteNode(Symbol(S)))
+    end
+    @eval @implement CellType Type{$S} begin
+        cellname(S) = $(QuoteNode(Symbol(S)))
     end
 end
 

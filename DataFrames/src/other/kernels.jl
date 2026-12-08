@@ -782,8 +782,7 @@ are, or copied with `copycols`, as upstream's `fromcolumns` does for a Tables.jl
 """
 function fromsource(t::TableSource, copycols::Bool)::_DF.DataFrame
     nms = tablenames(t)
-    cols = AbstractVector[vector(tablecolumn(t, i))
-                          for i in eachindex(nms)]
+    cols = Column[tablecolumn(t, i) for i in eachindex(nms)]   # kept typed by the trait (W-191)
     return _DF.DataFrame(cols, _DF.Index(nms), copycols = copycols)
 end
 

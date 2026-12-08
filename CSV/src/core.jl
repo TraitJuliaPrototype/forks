@@ -2691,7 +2691,7 @@ StringColumn(n::Int, e::UInt8, cq::UInt8) = StringColumn(fill(PAYLOAD_MISSING, n
 
 # Buffer 0 is the unreferenced source slot (DataStrings appends its own edit
 # arena after the last buffer).
-_buffers(col::StringColumn) = Vector{UInt8}[EMPTY_BYTES, col.extra, col.adopted...]
+_buffers(col::StringColumn) = append!(Vector{UInt8}[EMPTY_BYTES, col.extra], col.adopted)
 
 @noinline _extratoolarge() =
     throw(ArgumentError("a single chunk holds more than 2 GiB of text; use a smaller chunkbytes"))
@@ -3213,9 +3213,11 @@ end
 # L5: the driver.
 # ---------------------------------------------------------------------------
 
+# The columns are kept at a place typed by `Column`: code over them is code at a value known only by its
+# trait, which a closed build splits over the column types the program makes (compiler §7.6).
 struct ParsedTable
     names::Vector{Symbol}
-    columns::Vector{AbstractVector}
+    columns::Vector{Column}
     nrows::Int
     problems::Vector{Problem}
     droppedproblems::Int
@@ -3329,9 +3331,10 @@ end
 # A column request records the user's type intent for one source column.
 # `parsetype` is the type used by the scalar parser. `resulttype` is set only
 # for an explicit string output type or a checked numeric conversion.
+# (the types are values of `CellType`, W-191: code they choose is split over the reader's cell types in a build)
 struct ColumnDecision
-    parsetype::Union{Nothing, Type}
-    resulttype::Union{Nothing, Type}
+    parsetype::Union{Nothing, CellType}
+    resulttype::Union{Nothing, CellType}
     declaredmissing::Bool
 end
 
@@ -3367,11 +3370,14 @@ end
 
 # Narrow numeric requests use a wider scalar parser, followed by a checked
 # conversion. This keeps the scalar parsers small and preserves range errors.
-const NARROW_TYPES = Dict{Type, Type}(
-    Int8 => Int64, Int16 => Int64, Int32 => Int64,
-    UInt8 => Int64, UInt16 => Int64, UInt32 => Int64, UInt64 => Int128,
-    Float16 => Float64, Float32 => Float64)
-_nativetype(T::Type) = get(NARROW_TYPES, T, T)
+# The table is methods, as Julia keeps a computation on types (`promote_rule`): a caller that knows the
+# type gets the answer when it is compiled.
+_nativetype(::Type{T}) where {T} = T
+for (S, N) in ((Int8, Int64), (Int16, Int64), (Int32, Int64), (UInt8, Int64), (UInt16, Int64),
+               (UInt32, Int64), (UInt64, Int128), (Float16, Float64), (Float32, Float64))
+    @eval _nativetype(::Type{$S}) = $N
+end
+_isnarrow(::Type{T}) where {T} = _nativetype(T) !== T
 # Extensions register exact parsers for their scalar types (DataDecimals).
 _parseable(::Type) = false
 
@@ -3380,9 +3386,9 @@ _parseable(::Type) = false
 # `String` otherwise. Parsers has a fallback span method for every type, so
 # the check asks which method applies rather than whether one exists.
 const _PARSERS_SPAN_FALLBACK = which(Parsers.tryparse, Tuple{Type{Any}, Vector{UInt8}, Int, Int})
-_hasspanparser(T::Type) = hasmethod(Parsers.tryparse, Tuple{Type{T}, Vector{UInt8}, Int, Int}) &&
+_hasspanparser(::Type{T}) where {T} = hasmethod(Parsers.tryparse, Tuple{Type{T}, Vector{UInt8}, Int, Int}) &&
     which(Parsers.tryparse, Tuple{Type{T}, Vector{UInt8}, Int, Int}) !== _PARSERS_SPAN_FALLBACK
-_customparseable(T::Type) = isconcretetype(T) &&
+_customparseable(::Type{T}) where {T} = isconcretetype(T) &&
     (_hasspanparser(T) || hasmethod(Base.tryparse, Tuple{Type{T}, String}))
 
 # Dict keys can be an integer position, a name, or a regular expression. An
@@ -3418,10 +3424,12 @@ function _resolvekeys(dict::AbstractDict, names::Vector{Symbol}, ncols::Int, wha
     return out
 end
 
-function _columndecision(T)
-    T === nothing && return ColumnDecision()
-    T isa Type ||
-        throw(ArgumentError("column type must be a Type or nothing (got $(repr(T)))"))
+# A column's decision is a function of a type, compiled for each type it is given (`::Type{T}`, as
+# Julia compiles a function of a type): where a caller knows the type, the parsers' methods asked
+# below are answered for it when the code is compiled, in a closed build too.
+_columndecision(::Nothing) = ColumnDecision()
+_columndecision(T) = throw(ArgumentError("column type must be a Type or nothing (got $(repr(T)))"))
+function _columndecision(::Type{T}) where {T}
     declaredmissing = T !== Missing && Missing <: T
     requested = T === Missing ? Missing : Base.nonmissingtype(T)
     # A requested string type names the OUTPUT type: `types=String` returns
@@ -3442,7 +3450,12 @@ function _columndecision(T)
         "unsupported column type $parsetype: define " *
         "Parsers.tryparse(::Type{$parsetype}, buf::AbstractVector{UInt8}, i::Int, j::Int) " *
         "or Base.tryparse(::Type{$parsetype}, ::String)"))
-    resulttype = haskey(NARROW_TYPES, requested) ? requested : nothing
+    # a cell type the reader parses into is a value of `CellType` (W-191): CSV's own are members; a user's joins
+    # by a declaration, which a closed build reads where a session could find the parser by reflection
+    parsetype isa CellType || throw(ArgumentError(
+        "column type $parsetype is not a cell type the reader knows: declare it with " *
+        "`@implement CSV.CellTypes.CellType Type{$parsetype} begin cellname(T) = :$parsetype end`"))
+    resulttype = _isnarrow(requested) ? requested : nothing
     return ColumnDecision(parsetype, resulttype, declaredmissing)
 end
 
@@ -3830,7 +3843,7 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
     rowbases0 = nch == nchall ? rowbasesall : rowbasesall[1:nch]
 
     # -- select initial column types ------------------------------------------
-    seed = Union{Nothing, Type}[d.parsetype for d in plan.columns]
+    seed = Union{Nothing, CellType}[d.parsetype for d in plan.columns]
     userprovided = [d.parsetype !== nothing for d in plan.columns]
     wantmissing = [d.declaredmissing for d in plan.columns]
     # typed columns whose sample shows a missing cell get union-direct finals
@@ -3870,10 +3883,10 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
     # `promo` register with an immediate hot re-parse on conflict. The unmasked
     # driver writes final columns directly; the masked driver stages and
     # stitches compactly.
-    promo = Type[T for T in seed]
+    promo = CellType[T for T in seed]
     promolock = ReentrantLock()
     segments = Vector{Vector{Any}}(undef, nch)
-    segtypes = Vector{Vector{Type}}(undef, nch)
+    segtypes = Vector{Vector{CellType}}(undef, nch)
     pendingproblems = PendingProblemLog(maxproblems)
     mergeproblems!(pendingproblems, headerlog, 0)
     chunkrows = Int[nrows(ci) for ci in chunks]
@@ -3883,7 +3896,7 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
     end
     rowbases = cumsum([0; chunkrows[1:max(nch - 1, 0)]])
     ndata = rowmask === nothing ? sum(chunkrows; init=0) : count(rowmask)
-    cols = Vector{AbstractVector}(undef, ncols)
+    cols = Vector{Column}(undef, ncols)
     stitchjs = plan.sources
     mb = k -> rowmask === nothing ? 0 : rowbases0[k]
     # A concrete Bool/Int capture keeps worker callbacks the same type for
@@ -3933,7 +3946,7 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
                                   columnopts, rowmask, rowbases0)
         # unify: re-parse the (rare) segments parsed under a stale type.
         # `promo` is frozen now; a Missing segment upgrades without work.
-        finalstaged = Type[promo[j] for j in 1:ncols]
+        finalstaged = CellType[promo[j] for j in 1:ncols]
         stale = Tuple{Int, Int}[]
         for k in 1:nch, j in 1:ncols
             T = segtypes[k][j]
@@ -3957,9 +3970,8 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
         end
         parallelstitch = tasklimit > 1 && length(stitchjs) > 1 && ndata > 0 && length(chunks) > 1
         columnbudget = parallelstitch ? 1 : tasklimit
-        stitchcol = j -> (cols[j] = stitchcolumn(finalstaged[j], segments, segtypes, j, chunkrows,
-                                                 rowbases, ndata, buf, opts.e, d.cq,
-                                                 rowmask, rowbases0; tasklimit=columnbudget))
+        stitchcol = j -> _stitchinto!(finalstaged[j], cols, segments, segtypes, j, chunkrows,
+                                      rowbases, ndata, buf, opts.e, d.cq, rowmask, rowbases0, columnbudget)
         # single-chunk stitches are zero-copy finalizes — never worth a task spawn
         if parallelstitch
             _taskforeach(stitchcol, stitchjs, tasklimit)
@@ -3990,9 +4002,7 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
     # a user-declared Union{Missing,T} is the column type even without missings
     for j in stitchjs
         wantmissing[j] || continue
-        c = cols[j]
-        Missing <: eltype(c) && continue
-        cols[j] = _widenmissing(c)
+        _widenmissinginto!(cols, j, compiled_for(cols[j]))
     end
     selected === nothing && return ParsedTable(names, cols, ndata, log.items, log.dropped)
     return ParsedTable(names[stitchjs], cols[stitchjs], ndata, log.items, log.dropped)
@@ -4029,7 +4039,7 @@ function fusedchunk!(ci::ChunkIndex, buf::Vector{UInt8}, d::Dialect, ncols::Int,
         end
     end
     segs = Vector{Any}(undef, ncols)
-    st = Vector{Type}(undef, ncols)
+    st = Vector{CellType}(undef, ncols)
     for j in 1:ncols
         if selected !== nothing && !selected[j]
             # unselected columns simply don't exist to the value layer
@@ -4231,7 +4241,7 @@ function directwave!(cols, chunks, buf::Vector{UInt8}, d::Dialect, opts::ValueOp
     # segment wrote its long cells with payload buffer index 1 + k, so the
     # fold stores each segment's bytes at that slot (no copy, no repoint pass;
     # a chunk without long cells leaves an empty placeholder)
-    final = Type[promo[j] for j in 1:ncols]
+    final = CellType[promo[j] for j in 1:ncols]
     for j in allocjs
         final[j] === String || continue
         scol = finals[j]
@@ -4289,13 +4299,7 @@ function directwave!(cols, chunks, buf::Vector{UInt8}, d::Dialect, opts::ValueOp
     finjs = allocjs
     parallelfinalize = tasklimit > 1 && length(finjs) > 1 && ndata > (1 << 18)
     columnbudget = parallelfinalize ? 1 : tasklimit
-    finalizeone = j -> begin
-        T = final[j]
-        cols[j] = T === Missing ? fill(missing, ndata) :
-                  T === String ? finalizecolumn(String, finals[j]::StringColumn, ndata) :
-                  finalizecolumn(T, finals[j]::Union{TypedColumn{T}, UnionColumn{T}}, ndata;
-                                 tasklimit=columnbudget)
-    end
+    finalizeone = j -> _finalizeinto!(final[j], cols, finals, j, ndata, columnbudget)
     if parallelfinalize
         _taskforeach(finalizeone, finjs, tasklimit)
     else
@@ -4326,7 +4330,7 @@ function directchunk!(ci::ChunkIndex, buf::Vector{UInt8}, d::Dialect, opts::Valu
         end
     end
     segs = Vector{Any}(undef, ncols)
-    st = Vector{Type}(undef, ncols)
+    st = Vector{CellType}(undef, ncols)
     for j in 1:ncols
         if selected !== nothing && !selected[j]
             segs[j] = nothing
@@ -4471,6 +4475,27 @@ end
 # a Missing segment under a wider final type contributes all-absent rows with no
 # re-parse. String segments adopt their owned buffers and update payload buffer
 # indices without copying the string bytes.
+# The column a type value chooses, made and stored in a barrier compiled for the type: a closed build splits the
+# call over the reader's cell types, and stores each column at its own type (W-191). Joined before the store, the
+# columns of thirty types would be a value of no type a build can list.
+function _stitchinto!(::Type{T}, cols::Vector{Column}, segments, segtypes, j::Int, chunkrows, rowbases,
+                      ndata::Int, buf::Vector{UInt8}, e::UInt8, cq::UInt8, mask, inbases, budget::Int) where {T}
+    cols[j] = stitchcolumn(T, segments, segtypes, j, chunkrows, rowbases, ndata, buf, e, cq, mask, inbases;
+                           tasklimit=budget)
+    return nothing
+end
+function _finalizeinto!(::Type{T}, cols::Vector{Column}, finals, j::Int, ndata::Int, budget::Int) where {T}
+    cols[j] = T === Missing ? fill(missing, ndata) :
+              T === String ? finalizecolumn(String, finals[j]::StringColumn, ndata) :
+              finalizecolumn(T, finals[j]::Union{TypedColumn{T}, UnionColumn{T}}, ndata; tasklimit=budget)
+    return nothing
+end
+function _widenmissinginto!(cols::Vector{Column}, j::Int, c::Column)
+    v = unwrap(c)
+    Missing <: eltype(v) || (cols[j] = _widenmissing(v))
+    return nothing
+end
+
 function stitchcolumn(::Type{T}, segments, segtypes, j::Int, chunkrows, rowbases,
                       ndata::Int, buf::Vector{UInt8}, e::UInt8, cq::UInt8,
                       mask::Union{Nothing, Vector{Bool}}=nothing, inbases=nothing;

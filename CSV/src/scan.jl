@@ -117,7 +117,7 @@ function _executescanplan(src::IndexedSource, scan::Tables.Scan;
     reused = _reusepredicate(src, plan, kept, slices, seeds, b.offset)
     sources = Int[j for j in plan.sources if !haskey(reused, j)]
     if isempty(sources)
-        t2 = ParsedTable(Symbol[], AbstractVector[], nkept, Problem[], 0)
+        t2 = ParsedTable(Symbol[], Column[], nkept, Problem[], 0)
     else
         plan2 = ColumnPlan(plan.columns, sources, plan.positions, plan.predicate,
                            plan.opts, plan.colopts)
@@ -126,7 +126,7 @@ function _executescanplan(src::IndexedSource, scan::Tables.Scan;
         t2 = _narrowphase(t2, plan2, bi, phasecap; sourcerows=kept)
     end
     lookup = Dict(nm => i for (i, nm) in enumerate(names(t2)))
-    cols = AbstractVector[haskey(reused, j) ? reused[j] : columns(t2)[lookup[inputnames[j]]]
+    cols = Column[haskey(reused, j) ? reused[j] : columns(t2)[lookup[inputnames[j]]]
                           for j in plan.sources]
     tall = ParsedTable(inputnames[plan.sources], cols, nkept, problems(t2), t2.droppedproblems)
     t = _project(tall, b, inputnames)
@@ -160,7 +160,7 @@ function _streampredicate(src::IndexedSource, plan::ColumnPlan, b::Tables.BoundS
     probechunks = ChunkIndex[ci for ci in chunks if nrows(ci) > 0]
     inferred = sampletypes(p.buf, probechunks, ncols, plan.opts; nsample=max(ns, 1), selected,
                            sawmissing, colopts=plan.colopts, maxrows=window)
-    seedtypes = Type[_maptype(tm, inferred[j]) for j in predicate]
+    seedtypes = CellType[_maptype(tm, inferred[j]) for j in predicate]
     predcolumns = [ColumnDecision() for _ in inputnames]
     predplan = ColumnPlan(predcolumns, predicate, Int[], Int[], plan.opts, plan.colopts)
     batches = Batches(p.buf, chunks, inputnames[predicate], predplan, seedtypes,
@@ -211,7 +211,7 @@ function _streampredicate(src::IndexedSource, plan::ColumnPlan, b::Tables.BoundS
         k = last(group) + 1
     end
     fill!(view(mask, (window + 1):total), false)
-    return mask, ParsedTable(Symbol[], AbstractVector[], 0, sortproblems!(log), log.dropped), slices, seeds
+    return mask, ParsedTable(Symbol[], Column[], 0, sortproblems!(log), log.dropped), slices, seeds
 end
 
 # The rows of one chunk's column that passed the filter.
@@ -296,7 +296,7 @@ end
 # Put columns in the requested order and apply requested names.
 function _project(t::ParsedTable, b::Tables.BoundScan, inputnames::Vector{Symbol})
     lookup = Dict(nm => i for (i, nm) in enumerate(names(t)))
-    cols = AbstractVector[columns(t)[lookup[inputnames[c.index]]] for c in b.columns]
+    cols = Column[columns(t)[lookup[inputnames[c.index]]] for c in b.columns]
     return ParsedTable([c.name for c in b.columns], cols, t.nrows,
                        problems(t), t.droppedproblems)
 end

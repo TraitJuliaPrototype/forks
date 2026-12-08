@@ -742,7 +742,7 @@ function _describe(df::AbstractDataFrame, stats::AbstractVector)
     # functions, called as upstream does
     dcols = _dcolumns(df)
     col_stats_dicts = map(eachindex(dcols)) do i
-        d = colstats(dcols[i], predefined_funs_local)   # opened by the kernel's bound (E-214)
+        d = colstats(compiled_for(dcols[i]), predefined_funs_local)   # a worker per column type: the column handed over as its wrapper
         if !isempty(custom_funs)
             col = df[!, i]
             get_stats!(d, eltype(col) >: Missing ? skipmissing(col) : col, custom_funs)

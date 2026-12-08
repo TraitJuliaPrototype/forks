@@ -684,7 +684,7 @@ function _copy_table_note_metadata!(dst::DataFrame, src)
     emptymetadata!(dst)
     if DataAPI.metadatasupport(typeof(src)).read
         for key in metadatakeys(src)
-            val, style = metadata(src, key, style=true)
+            val, style = metadata(src, key, style=true)::Tuple{Any, Any}   # DataAPI: `style=true` gives the value and its style
             style === :note && metadata!(dst, key, val, style=:note)
         end
     end
@@ -698,7 +698,7 @@ function _copy_col_note_metadata!(dst::DataFrame, dst_col, src, src_col)
     emptycolmetadata!(dst, dst_col)
     if DataAPI.colmetadatasupport(typeof(src)).read
         for key in colmetadatakeys(src, src_col)
-            val, style = colmetadata(src, src_col, key, style=true)
+            val, style = colmetadata(src, src_col, key, style=true)::Tuple{Any, Any}   # DataAPI: `style=true` gives the value and its style
             style === :note && colmetadata!(dst, dst_col, key, val, style=:note)
         end
     end
@@ -714,7 +714,7 @@ function _copy_all_note_metadata!(dst::DataFrame, src)
         for (col, col_keys) in colmetadatakeys(src)
             if hasproperty(dst, col)
                 for key in col_keys
-                    val, style = colmetadata(src, col, key, style=true)
+                    val, style = colmetadata(src, col, key, style=true)::Tuple{Any, Any}   # DataAPI: `style=true` gives the value and its style
                     style === :note && colmetadata!(dst, col, key, val, style=:note)
                 end
             end
@@ -729,7 +729,7 @@ function _copy_all_all_metadata!(dst::DataFrame, src)
     emptymetadata!(dst)
     if DataAPI.metadatasupport(typeof(src)).read
         for key in metadatakeys(src)
-            val, style = metadata(src, key, style=true)
+            val, style = metadata(src, key, style=true)::Tuple{Any, Any}   # DataAPI: `style=true` gives the value and its style
             metadata!(dst, key, val, style=style)
         end
     end
@@ -738,7 +738,7 @@ function _copy_all_all_metadata!(dst::DataFrame, src)
         for (col, col_keys) in colmetadatakeys(src)
             if hasproperty(dst, col)
                 for key in col_keys
-                    val, style = colmetadata(src, col, key, style=true)
+                    val, style = colmetadata(src, col, key, style=true)::Tuple{Any, Any}   # DataAPI: `style=true` gives the value and its style
                     colmetadata!(dst, col, key, val, style=style)
                 end
             end

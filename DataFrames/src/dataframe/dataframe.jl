@@ -238,7 +238,30 @@ mutable struct DataFrame <: AbstractDataFrame
 
         return new(Column[tocolumn(col::AbstractVector) for col in columns], colindex, nothing, nothing, true)
     end
+
+    # forks (W-191): the columns already kept as `Column` (a reader's table, another data frame's columns): the
+    # checks read them through the trait, at a place a closed build splits over the program's column types
+    function DataFrame(columns::Vector{Column}, colindex::Index; copycols::Bool=true)
+        length(columns) == length(colindex) ||
+            throw(DimensionMismatch("Number of columns ($(length(columns))) and number of " *
+                                    "column names ($(length(colindex))) are not equal"))
+        isempty(columns) && return new(Column[], Index(), nothing, nothing, true)
+        len = nrows(columns[1])
+        for i in 2:length(columns)
+            n = nrows(columns[i])
+            n == len || throw(DimensionMismatch("column :$(_names(colindex)[1]) has length $len and column " *
+                                                ":$(_names(colindex)[i]) has length $n"))
+        end
+        cols = Column[copycols ? _copycolumn(c) : c for c in columns]
+        for (i, col) in enumerate(cols)
+            firstindex(col) == 1 || _onebased_check_error(i, col)
+        end
+        return new(cols, colindex, nothing, nothing, true)
+    end
 end
+# a column's copy: its rows, taken by the column's own operation, whose result a closed build counts by each
+# member's own (`take` declares a column). A reader's or a data frame's columns are never ranges.
+_copycolumn(c::Column) = Tables.ColumnCore.take(c, 1:nrows(c))
 
 function _preprocess_column(col::Any, len::Integer, copycols::Bool)
     if col isa AbstractRange
@@ -461,8 +484,12 @@ struct ColumnVectors <: AbstractVector{AbstractVector}
 end
 Base.size(c::ColumnVectors) = size(c.cols)
 Base.IndexStyle(::Type{ColumnVectors}) = IndexLinear()
-Base.@propagate_inbounds Base.getindex(c::ColumnVectors, i::Int) = Tables.ColumnCore.vector(c.cols[i])
-Base.@propagate_inbounds Base.getindex(c::ColumnVectors, I::AbstractVector) = AbstractVector[Tables.ColumnCore.vector(d) for d in c.cols[I]]
+# the stored vector itself, typed by the trait it is kept at: code over it is at a value known only by its trait,
+# which a closed build splits over the program's column types (W-191). A stored column is the vector itself,
+# so this is `vector(c.cols[i])` with the trait's type kept.
+Base.@propagate_inbounds Base.getindex(c::ColumnVectors, i::Int) = c.cols[i]
+# several stored vectors, kept typed by the trait (W-191): a data frame made of them takes them as `Column`s
+Base.@propagate_inbounds Base.getindex(c::ColumnVectors, I::AbstractVector) = c.cols[I]
 Base.@propagate_inbounds function Base.setindex!(c::ColumnVectors, v::AbstractVector, i::Int)
     c.cols[i] = tocolumn(v)
     return c
@@ -503,7 +530,7 @@ julia> nrow(df)
 10
 ```
 """ # note: these type assertions are required to pass tests
-nrow(df::DataFrame) = ncol(df) > 0 ? length(_columns(df)[1])::Int : 0
+nrow(df::DataFrame) = ncol(df) > 0 ? nrows(_dcolumn(df, 1)) : 0
 
 ##############################################################################
 ##
@@ -606,6 +633,14 @@ function _threaded_getindex(selected_rows::AbstractVector,
                             df_columns::AbstractVector,
                             idx::AbstractIndex)
     if length(selected_rows) >= 100_000 && Threads.nthreads() > 1
+        if df_columns isa ColumnVectors && selected_rows isa AbstractVector{Int}
+            # each column's own row selection (W-191: a column kept at its trait, `take` declared a column)
+            tcols = Vector{Column}(undef, length(selected_columns))
+            @sync for i in eachindex(tcols)
+                @spawn tcols[i] = Tables.ColumnCore.take(df_columns.cols[selected_columns[i]], selected_rows)
+            end
+            return DataFrame(tcols, idx, copycols=false)
+        end
         new_columns = Vector{AbstractVector}(undef, length(selected_columns))
         @sync for i in eachindex(new_columns)
             @spawn new_columns[i] = df_columns[selected_columns[i]][selected_rows]
@@ -613,7 +648,7 @@ function _threaded_getindex(selected_rows::AbstractVector,
         return DataFrame(new_columns, idx, copycols=false)
     elseif df_columns isa ColumnVectors && selected_rows isa AbstractVector{Int}
         # the column's own row selection, an operation of `Column` (Tables.ColumnCore.take)
-        return DataFrame(AbstractVector[Tables.ColumnCore.take(df_columns.cols[i], selected_rows) for i in selected_columns],
+        return DataFrame(Column[Tables.ColumnCore.take(df_columns.cols[i], selected_rows) for i in selected_columns],
                          idx, copycols=false)
     else
         return DataFrame(AbstractVector[df_columns[i][selected_rows] for i in selected_columns],
@@ -634,14 +669,9 @@ end
     # duplicate as index(df)[col_inds] already checks this
     idx = Index(lookup, u)
 
-    if length(selected_columns) == 1
-        new_df = DataFrame(AbstractVector[_columns(df)[selected_columns[1]][row_inds]],
-                           idx, copycols=false)
-    else
-        # Computing integer indices once for all columns is faster
-        selected_rows = T === Bool ? _findall(row_inds) : row_inds
-        new_df = _threaded_getindex(selected_rows, selected_columns, _columns(df), idx)
-    end
+    # (one column or several: each by its own row selection, W-191)
+    selected_rows = T === Bool ? _findall(row_inds) : row_inds
+    new_df = _threaded_getindex(selected_rows, selected_columns, _columns(df), idx)
 
     _copy_all_note_metadata!(new_df, df)
     return new_df
@@ -653,13 +683,9 @@ end
     end
     idx = copy(index(df))
 
-    if ncol(df) == 1
-        new_df = DataFrame(AbstractVector[_columns(df)[1][row_inds]], idx, copycols=false)
-    else
-        # Computing integer indices once for all columns is faster
-        selected_rows = T === Bool ? _findall(row_inds) : row_inds
-        new_df = _threaded_getindex(selected_rows, 1:ncol(df), _columns(df), idx)
-    end
+    # (one column or several: each by its own row selection, W-191)
+    selected_rows = T === Bool ? _findall(row_inds) : row_inds
+    new_df = _threaded_getindex(selected_rows, 1:ncol(df), _columns(df), idx)
 
     _copy_all_note_metadata!(new_df, df)
     return new_df

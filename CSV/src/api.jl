@@ -1091,9 +1091,12 @@ _resolveddelim(d::Dialect) = d.delim isa UInt8 ? Char(d.delim) : String(copy(d.d
 # rule: a reader that retried then agrees with one that did not, whatever made it
 # retry (a bare quote past `limit` for `File`, a window boundary for `Chunks`).
 # `_prepare`'s own recursion freezes the same way, with its locals.
-_relenient(p::Prepared; kw...) =
-    _prepare(p.buf; kw..., delim=_resolveddelim(p.d),
-             ignorerepeated=p.d.ignorerepeated, lenient=true)
+function _relenient(p::Prepared; kw...)
+    delim = p.d.delim
+    return delim isa UInt8 ?
+        _prepare(p.buf; kw..., delim=Char(delim), ignorerepeated=p.d.ignorerepeated, lenient=true) :
+        _prepare(p.buf; kw..., delim=String(copy(delim)), ignorerepeated=p.d.ignorerepeated, lenient=true)
+end
 
 # A bare quote in the data range makes the structural scan unsound the same way
 # one in the header prefix does. Prepare the source again under the lenient
@@ -1332,16 +1335,23 @@ _hasstringrequest(d::ColumnDecision) = d.parsetype === String && d.resulttype !=
 _requestedstring(d::ColumnDecision) = d.parsetype === String ? d.resulttype : nothing
 function _requestedstrings(plan::ColumnPlan, sources=plan.sources)
     any(j -> _hasstringrequest(plan.columns[j]), sources) || return nothing
-    return Union{Nothing, Type}[_requestedstring(plan.columns[j]) for j in sources]
+    return Union{Nothing, TextType}[_texttype(_requestedstring(plan.columns[j])) for j in sources]
 end
+# a requested string type as a value of `TextType` (W-191): a type the reader converts into is a member
+_texttype(::Nothing) = nothing
+_texttype(S::Type) = S isa TextType ? S :
+    throw(ArgumentError("string type $S is not one the reader converts into: CSV converts into " *
+                        "String, Symbol and DataString, and the types an extension declares a " *
+                        "`CSV.TextType` (InlineStrings' with InlineStrings loaded)"))
 
 function _finishstrings(t::ParsedTable, stringtype::Type, requests; tasklimit::Int=Threads.nthreads())
     requests === nothing && stringtype === DataString && return _pooledarrays(t)
     any(c -> c isa PooledColumn || c isa DataStringVector, t.columns) || return t
-    cols = AbstractVector[t.columns...]
+    st = _texttype(stringtype)::TextType
+    cols = copy(t.columns)   # (a copy, not a splat: a splat's arity is known only when it runs)
     jobs = Int[]
     for j in eachindex(cols)
-        S = requests === nothing ? stringtype : something(requests[j], stringtype)
+        S = requests === nothing ? st : something(requests[j], st)
         c = cols[j]
         (c isa PooledColumn || (c isa DataStringVector && S !== DataString)) && push!(jobs, j)
     end
@@ -1349,17 +1359,23 @@ function _finishstrings(t::ParsedTable, stringtype::Type, requests; tasklimit::I
     # long columns use all workers on one column at a time.
     parallelcolumns = length(jobs) >= tasklimit || t.nrows < 2 * _ROWS_PER_TASK
     columnbudget = parallelcolumns ? 1 : tasklimit
-    convertone = j -> begin
-        S = requests === nothing ? stringtype : something(requests[j], stringtype)
-        c = cols[j]
-        if c isa PooledColumn
-            cols[j] = _topooledarray(c, S === DataString ? String : S)
-        elseif c isa DataStringVector
-            cols[j] = _materializecolumn(S, c, columnbudget)
-        end
-    end
+    convertone = j -> _convertstrings!(requests === nothing ? st : something(requests[j], st), cols, j, columnbudget)
     _conversionforeach(convertone, jobs, parallelcolumns ? tasklimit : 1)
     return ParsedTable(t.names, cols, t.nrows, t.problems, t.droppedproblems)
+end
+# One column's conversion to the string type `S`: code chosen by the type value (a member of `TextType`), then by
+# the column, each conversion stored at its own type in a barrier compiled per column type (W-191).
+# (the type value opened first, by a method at its own type, then the column: one split each, not their product)
+_convertstrings!(::Type{S}, cols::Vector{Column}, j::Int, budget::Int) where {S} =
+    _convertinto!(cols, j, compiled_for(cols[j]), S, budget)
+function _convertinto!(cols::Vector{Column}, j::Int, c::Column, ::Type{S}, budget::Int) where {S}
+    v = unwrap(c)
+    if v isa PooledColumn
+        cols[j] = _topooledarray(v, S === DataString ? String : S)
+    elseif v isa DataStringVector
+        cols[j] = _materializecolumn(S, v, budget)
+    end
+    return nothing
 end
 
 # Tables.Scan execution is included after this file.
@@ -1441,7 +1457,7 @@ function File(sources::AbstractVector; source=nothing, kw...)
     counts = [getfield(f, :table).nrows for f in files]
     total = sum(counts)
     outnames = copy(names(getfield(files[1], :table)))
-    cols = AbstractVector[_chaincolumn(
+    cols = Column[_chaincolumn(
         AbstractVector[_colpiece(f, nm) for f in files], counts, total) for nm in outnames]
     if source !== nothing
         srcname = Symbol(source isa Pair ? source.first : source)
@@ -1620,25 +1636,29 @@ function _cellstring(buf::Vector{UInt8}, ci, lr::Int, f::Int, opts,
     return String(buf[cpos:(cpos + clen - 1)])
 end
 
-function _transposedcolumn(buf::Vector{UInt8}, ci, lr::Int, startf::Int, n::Int,
-                           T0, opts, log::ProblemLog, col::Int,
-                           declaredmissing::Bool=false)
+# The column of input row `j`, stored in `cols[j]`. Its cell type is detected cell by cell and kept at a place
+# typed by `CellType`; the column is made and stored in a barrier compiled for that type (W-191), so its cells
+# parse and store without a dispatch each, and a closed build splits the choice over the reader's cell types.
+function _transposedcolumn!(cols::Vector{Column}, j::Int, buf::Vector{UInt8}, ci, lr::Int, startf::Int, n::Int,
+                            T0, opts, log::ProblemLog, col::Int, declaredmissing::Bool=false)
     nf = nfields(ci, lr)
-    T = T0
-    if T === nothing
-        T = Missing
+    Tv = CellType[T0 === nothing ? Missing : T0]
+    if T0 === nothing
         for f in startf:min(nf, startf + n - 1)
             sp = fieldspan(ci, lr, f)
             sp === nothing && continue
-            T = promote_kernel(T, detecttype(buf, sp[1], sp[2], opts))
+            Tv[1] = promote_kernel(Tv[1], detecttype(buf, sp[1], sp[2], opts))
         end
     end
-    T === Missing && T0 === nothing && return fill(missing, n)
-    T === String && return _transposedstrings(buf, ci, lr, startf, n, opts, log, col, declaredmissing)
-    # `T` is a runtime value here; the typed loop specializes on it once per
-    # column so its cells parse and store without a dispatch each
-    return _transposedtyped(T, buf, ci, lr, startf, n, T0 !== nothing, opts, log, col,
-                            declaredmissing)
+    _transposedinto!(Tv[1], cols, j, buf, ci, lr, startf, n, T0 !== nothing, opts, log, col, declaredmissing)
+    return nothing
+end
+function _transposedinto!(::Type{T}, cols::Vector{Column}, j::Int, buf::Vector{UInt8}, ci, lr::Int, startf::Int,
+                          n::Int, requested::Bool, opts, log::ProblemLog, col::Int, declaredmissing::Bool) where {T}
+    cols[j] = T === Missing && !requested ? fill(missing, n) :
+              T === String ? _transposedstrings(buf, ci, lr, startf, n, opts, log, col, declaredmissing) :
+              _transposedtyped(T, buf, ci, lr, startf, n, requested, opts, log, col, declaredmissing)
+    return nothing
 end
 
 function _transposedstrings(buf::Vector{UInt8}, ci, lr::Int, startf::Int, n::Int, opts,
@@ -1809,18 +1829,18 @@ function _transposedfile(source; types=nothing, pool=DEFAULT_POOL, downcast::Boo
         plan = settlecolumns(names, opts; types, colopts, validate)
         # narrow numeric requests parse natively here; a requested string type is
         # applied after the parse by `_finishstrings`
-        seed = Union{Nothing, Type}[_hasstringrequest(d) ? String : accessparsetype(d)
+        seed = Union{Nothing, CellType}[_hasstringrequest(d) ? String : accessparsetype(d)
                                     for d in plan.columns]
         # Each input row becomes one output column, parsed independently. Problems
         # carry the cell index as their row, so no rebasing applies across columns.
         pending = PendingProblemLog(maxproblems)
         mergeproblems!(pending, headerlog, 0)
-        cols = Vector{AbstractVector}(undef, ncols)
+        cols = Vector{Column}(undef, ncols)
         _taskforeach(1:ncols, tasklimit) do j
             r = rows[j]
             collog = ProblemLog(maxproblems)
-            cols[j] = _transposedcolumn(buf, r[1], r[2], startf, n, seed[j], colopts[j],
-                                        collog, j, plan.columns[j].declaredmissing)
+            _transposedcolumn!(cols, j, buf, r[1], r[2], startf, n, seed[j], colopts[j],
+                               collog, j, plan.columns[j].declaredmissing)
             mergeproblems!(pending, collog, j)
         end
         log = finishproblems(pending, zeros(Int, ncols))
@@ -1998,8 +2018,8 @@ function _poolcolumns(t::ParsedTable, specs::AbstractVector; tasklimit::Int=Thre
     js = [j for (j, c) in enumerate(t.columns)
           if c isa DataStringVector && j <= length(specs) && specs[j] !== nothing]
     isempty(js) && return t
-    cols = AbstractVector[t.columns...]
-    pooled = Vector{Any}(nothing, length(js))
+    cols = copy(t.columns)   # (a copy, not a splat: a splat's arity is known only when it runs)
+    pooled = Vector{Union{Nothing, Column}}(nothing, length(js))   # (a column or none: W-191)
     parallelcolumns = length(js) >= tasklimit || t.nrows < 2 * _ROWS_PER_TASK
     columnbudget = parallelcolumns ? 1 : tasklimit
     poolone = i -> (pooled[i] = _poolcolumn(cols[js[i]]::DataStringVector, specs[js[i]];
@@ -2043,7 +2063,7 @@ function _narrowtypes(t::ParsedTable, plan::ColumnPlan, chunks, maxproblems::Int
         return t, firstproblem
     sourcerows === nothing || length(sourcerows) == t.nrows ||
         throw(ArgumentError("source-row map length $(length(sourcerows)) != $(t.nrows) rows"))
-    cols = AbstractVector[t.columns...]
+    cols = copy(t.columns)   # (a copy, not a splat: a splat's arity is known only when it runs)
     # Narrow conversion is part of parsing, not a later unbounded side channel.
     # Seed the same bounded log with the parse/header diagnostics, then add
     # conversion failures through its source-earliest retention policy.
@@ -2056,12 +2076,23 @@ function _narrowtypes(t::ParsedTable, plan::ColumnPlan, chunks, maxproblems::Int
     for (o, j) in enumerate(plan.sources)
         T = plan.columns[j].resulttype
         T === nothing && continue
-        c = cols[o]
-        Base.nonmissingtype(eltype(c)) in (Int64, Int128, Float64) || continue
-        cols[o] = _narrowcolumn(T, c, j, chunks, log, problemrowbase, sourcerows)
+        _narrowinto!(T, cols, o, j, chunks, log, problemrowbase, sourcerows)
     end
     sortproblems!(log)
     return ParsedTable(t.names, cols, t.nrows, log.items, log.dropped), log.first
+end
+
+# The requested type opened first, by a method at its own type, then the column, as its wrapper: one split
+# each, not their product; the narrowed column stored at its own type (W-191).
+_narrowinto!(::Type{T}, cols::Vector{Column}, o::Int, j::Int, chunks, log::ProblemLog, problemrowbase::Int,
+             sourcerows) where {T} =
+    _narrowcolumninto!(cols, o, compiled_for(cols[o]), T, j, chunks, log, problemrowbase, sourcerows)
+function _narrowcolumninto!(cols::Vector{Column}, o::Int, c::Column, ::Type{T}, j::Int, chunks, log::ProblemLog,
+                            problemrowbase::Int, sourcerows) where {T}
+    v = unwrap(c)
+    Base.nonmissingtype(eltype(v)) in (Int64, Int128, Float64) || return nothing
+    cols[o] = _narrowcolumn(T, v, j, chunks, log, problemrowbase, sourcerows)
+    return nothing
 end
 
 # One column's checked conversion. A function barrier: `T` and the concrete
@@ -2135,11 +2166,18 @@ function _downcastint(lo::Int64, hi::Int64)
     return Int64
 end
 
+# The narrower integer types are a closed set: each is a branch whose result has its own type, as a `match`
+# over the set (W-191), where a type chosen as a value would make a column of a type known only when it runs.
+function _downcastto(v::AbstractVector, lo::Int64, hi::Int64, ::Type{M}) where {M}
+    typemin(Int8) <= lo && hi <= typemax(Int8) && return convert(Vector{Union{Int8, M}}, v)
+    typemin(Int16) <= lo && hi <= typemax(Int16) && return convert(Vector{Union{Int16, M}}, v)
+    typemin(Int32) <= lo && hi <= typemax(Int32) && return convert(Vector{Union{Int32, M}}, v)
+    return v
+end
 function _downcastcol(v::Vector{Int64})
     isempty(v) && return v
     lo, hi = extrema(v)
-    T = _downcastint(lo, hi)
-    return T === Int64 ? v : convert(Vector{T}, v)
+    return _downcastto(v, lo, hi, Union{})
 end
 
 function _downcastcol(v::Vector{Union{Int64, Missing}})
@@ -2151,13 +2189,18 @@ function _downcastcol(v::Vector{Union{Int64, Missing}})
         hi = max(hi, x)
     end
     n == 0 && return v
-    T = _downcastint(lo, hi)
-    return T === Int64 ? v : convert(Vector{Union{T, Missing}}, v)
+    return _downcastto(v, lo, hi, Missing)
 end
 
 _downcastcol(v::AbstractVector) = v
+# each column downcast in a barrier compiled for its type: the result is stored there, at its own type, so a
+# closed build counts the columns it makes, not every vector (W-191)
+_downcastinto!(cols::Vector{Column}, j::Int, c::Column) = (cols[j] = _downcastcol(unwrap(c)); nothing)
 function _downcast(t::ParsedTable)
-    cols = AbstractVector[_downcastcol(c) for c in t.columns]
+    cols = copy(t.columns)
+    for j in eachindex(cols)
+        _downcastinto!(cols, j, compiled_for(cols[j]))
+    end
     return ParsedTable(t.names, cols, t.nrows, t.problems, t.droppedproblems)
 end
 
@@ -2191,9 +2234,17 @@ end
 
 function _pooledarrays(t::ParsedTable, ::Type{S}=String) where {S}
     any(c -> c isa PooledColumn, t.columns) || return t
-    cols = AbstractVector[c isa PooledColumn ? _topooledarray(c, S) : c
-                          for c in t.columns]
+    cols = copy(t.columns)
+    for j in eachindex(cols)
+        _pooledinto!(cols, j, compiled_for(cols[j]), S)
+    end
     return ParsedTable(t.names, cols, t.nrows, t.problems, t.droppedproblems)
+end
+# each pooled column converted in a barrier compiled for its type, stored there at its own type (W-191)
+function _pooledinto!(cols::Vector{Column}, j::Int, c::Column, ::Type{S}) where {S}
+    v = unwrap(c)
+    v isa PooledColumn && (cols[j] = _topooledarray(v, S))
+    return nothing
 end
 
 # --- the string-output hook -------------------------------------------------
@@ -2768,7 +2819,7 @@ struct Chunks
     maxproblems::Int
     on_error::Symbol
     stringtype::Type
-    stringrequests::Union{Nothing, Vector{Union{Nothing, Type}}}  # settled per column
+    stringrequests::Union{Nothing, Vector{Union{Nothing, TextType}}}  # settled per column
     poolspec::Union{Nothing, Tuple{Float64, Int}}
     warned::Base.RefValue{Bool}   # on_error=:warn reports the first batch with problems
 end
@@ -2866,8 +2917,8 @@ end
 # `:barequote` (the structural scan was unsound), with the number of windows
 # that held rows. Iteration walks these same windows under the same conditions,
 # so a completed pass has counted the batches.
-function _settlewindows!(types::Vector{Type}, allowmissing::Vector{Bool},
-                         maxlens::Vector{Int}, seed::Vector{Union{Nothing, Type}},
+function _settlewindows!(types::Vector{CellType}, allowmissing::Vector{Bool},
+                         maxlens::Vector{Int}, seed::Vector{Union{Nothing, CellType}},
                          p::Prepared, windowbytes::Int, plan::ColumnPlan, ntasks::Int)
     for (q, j) in enumerate(plan.sources)
         types[q] = something(seed[q], Missing)
@@ -2919,9 +2970,9 @@ end
 # when a window holds a quote that did not start its field: the caller prepares
 # the source again under the lenient quote rule.
 function _settleschema(p::Prepared, windowbytes::Int, plan::ColumnPlan, ntasks::Int)
-    seed = Union{Nothing, Type}[plan.columns[j].parsetype for j in plan.sources]
+    seed = Union{Nothing, CellType}[plan.columns[j].parsetype for j in plan.sources]
     n = length(seed)
-    types = Vector{Type}(undef, n)
+    types = Vector{CellType}(undef, n)
     allowmissing = Vector{Bool}(undef, n)
     maxlens = Vector{Int}(undef, n)
     while true
@@ -2929,14 +2980,14 @@ function _settleschema(p::Prepared, windowbytes::Int, plan::ColumnPlan, ntasks::
                                            windowbytes, plan, ntasks)
         outcome === :barequote && return nothing
         outcome === :done && return (types, allowmissing, maxlens, windows)
-        seed = Union{Nothing, Type}[T for T in types]   # the wider Timestamp seed
+        seed = Union{Nothing, CellType}[T for T in types]   # the wider Timestamp seed
     end
 end
 
 # The settled schema as a column plan. A selected column becomes a requested
 # column: the batch driver parses it at that type, leaves an invalid cell
 # missing (the pre-pass proved there are none), and honors the missing flag.
-function _settledplan(plan::ColumnPlan, types::Vector{Type}, allowmissing::Vector{Bool})
+function _settledplan(plan::ColumnPlan, types::Vector{CellType}, allowmissing::Vector{Bool})
     columns = copy(plan.columns)
     for (q, j) in enumerate(plan.sources)
         columns[j] = ColumnDecision(types[q], plan.columns[j].resulttype, allowmissing[q])
@@ -3008,10 +3059,10 @@ end
 # forks: a string type from an implementation settles to the cell type of the column it gives
 _settledstringtype(::Type{S}, maxlen::Int) where {S} =
     _istextsink(S) ? nonmissingtype(eltype(ColumnParsers.textcolumn(_textsink(S), maxlen, 0, false))) : S
-function _settlestringrequests(plan::ColumnPlan, seedtypes::Vector{Type},
+function _settlestringrequests(plan::ColumnPlan, seedtypes::Vector{CellType},
                                maxlens::Vector{Int}, stringtype::Type)
     requests = _requestedstrings(plan)
-    settled = requests === nothing ? Union{Nothing, Type}[nothing for _ in seedtypes] :
+    settled = requests === nothing ? Union{Nothing, TextType}[nothing for _ in seedtypes] :
                                      copy(requests)
     changed = false
     for q in eachindex(seedtypes)

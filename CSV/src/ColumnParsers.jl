@@ -17,9 +17,11 @@ module ColumnParsers
 using TraitWorld
 @trait_module
 using Tables.ColumnCore: Column, nrows, cell, emptycells, TableSource
+using ..CellTypes: CellType, TextType
+import ..CellTypes: cellname, textname
 const _CSV = parentmodule(@__MODULE__)
 export CSVSource, rawsource, readfile, CSVColumn, parsecell!, parsecells!,
-       TextColumn, textcolumn, settext!, rowtexttype, rowtext, filltext!
+       TextColumn, textcolumn, settext!, rowtexttype, rowtext, filltext!, TextType, textname
 
 "What the reader reads: a path, an `IO`, or bytes; `rawsource` is the value itself."
 @trait CSVSource begin
@@ -129,10 +131,32 @@ A column text cells are converted into, for a string type other than CSV's own.
 """
 @trait TextColumn{T} <: Column{T} begin
     T = eltype(Self)
-    textcolumn(c::TextColumn, maxlen::Int, n::Int, withmissing::Bool)::AbstractVector
+    textcolumn(c::TextColumn, maxlen::Int, n::Int, withmissing::Bool)::Column
     settext!(c::TextColumn, i::Int, x::Union{Missing, _CSV.DataString})::Nothing
     rowtexttype(c::TextColumn)::Type
     rowtext(c::TextColumn, x::_CSV.DataString)::AbstractString
+end
+
+@implement TextType Type{String} begin
+    textname(S) = :String
+end
+@implement TextType Type{Symbol} begin
+    textname(S) = :Symbol
+end
+@implement TextType Type{_CSV.DataString} begin
+    textname(S) = :DataString
+end
+
+# CSV's cell types, as values of `CellType` (W-191): those the reader detects and promotes to, those a
+# request names (a narrower number, a wider one, a string type); InlineStrings' in `CSVInlineStringsExt`
+for T in (Missing, String, _CSV.DataString, Symbol, Bool, Char, Int64, Int128, Float64, BigInt, BigFloat,
+          _CSV.Dates.Date, _CSV.Dates.DateTime, _CSV.Dates.Time, Base.UUID,
+          _CSV.Timestamp{_CSV.Dates.Nanosecond}, _CSV.Timestamp{_CSV.Dates.Microsecond},
+          _CSV.Timestamp{_CSV.Dates.Millisecond}, _CSV.Timestamp{_CSV.Dates.Second},
+          Int8, Int16, Int32, UInt8, UInt16, UInt32, UInt64, Float16, Float32)
+    @eval @implement CellType Type{$T} begin
+        cellname(T) = $(QuoteNode(Symbol(T)))
+    end
 end
 
 "Convert the text cells of `col` (its first `n`) into `c` (a worker per key)."

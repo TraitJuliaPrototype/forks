@@ -40,7 +40,7 @@ for a column kept in a container typed by `Column` (traits §3.6, §8.1).
     nrows(c::Column)::Int
     cell(c::Column{T}, i::Int)::T
     emptycells(c::Column{T}, n::Int)::Vector{T}
-    take(c::Column, rows::AbstractVector{Int})::AbstractVector
+    take(c::Column, rows::AbstractVector{Int})::Column   # a new column of the same kind: a column, which a closed build counts by the members' own results
     vector(c::Column)::AbstractVector
 end
 @implement Column{T} AbstractVector{T} where {T} begin
