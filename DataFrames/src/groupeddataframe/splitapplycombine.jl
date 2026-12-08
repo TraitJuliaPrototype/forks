@@ -608,6 +608,55 @@ function prepare_idx_keeprows(idx::AbstractVector{<:Integer},
     return idx_keeprows
 end
 
+# forks (W-191): one task per spec, each spec at its own type: a recursion over the specs' tuple, as Polars
+# keeps a typed expression per spec. A session infers it once (`@nospecializeinfer`); a build at each spec's type.
+_spawn_specs!(tasks::Vector{Task}, i::Int, cs::Tuple{}, optional_transform::Vector{Bool}, args...) = tasks
+Base.@nospecializeinfer function _spawn_specs!(tasks::Vector{Task}, i::Int, @nospecialize(cs::Tuple),
+                                               optional_transform::Vector{Bool}, parentdf::AbstractDataFrame,
+                                               gd::GroupedDataFrame, seen_cols::Dict{Symbol, Tuple{Bool, Int}},
+                                               trans_res::Vector{TransformationResult}, idx_agg::Ref{Vector{Int}},
+                                               idx_keeprows::Vector{Int}, keeprows::Bool, copycols::Bool,
+                                               threads::Bool)
+    tasks[i] = _spawn_spec(first(cs), optional_transform[i], parentdf, gd, seen_cols, trans_res,
+                           idx_agg, idx_keeprows, keeprows, copycols, threads)
+    return _spawn_specs!(tasks, i + 1, Base.tail(cs), optional_transform, parentdf, gd, seen_cols, trans_res,
+                         idx_agg, idx_keeprows, keeprows, copycols, threads)
+end
+
+Base.@nospecializeinfer function _spawn_spec(@nospecialize(cs_i), optional_i::Bool, parentdf::AbstractDataFrame,
+                                             gd::GroupedDataFrame, seen_cols::Dict{Symbol, Tuple{Bool, Int}},
+                                             trans_res::Vector{TransformationResult}, idx_agg::Ref{Vector{Int}},
+                                             idx_keeprows::Vector{Int}, keeprows::Bool, copycols::Bool,
+                                             threads::Bool)::Task
+    return @spawn_or_run_task threads if length(gd) > 0 && isagg(cs_i, gd)
+        _combine_process_agg(cs_i, optional_i, parentdf, gd,
+                             seen_cols, trans_res, idx_agg[])
+    elseif keeprows && cs_i isa Pair && first(last(cs_i)) === identity &&
+           !(first(cs_i) isa AsTable) && (last(last(cs_i)) isa Symbol)
+        # this is a fast path used when
+        # we pass a column or rename a column in select or transform
+        _combine_process_noop(cs_i, optional_i, parentdf,
+                              seen_cols, trans_res, idx_keeprows, copycols)
+    elseif cs_i isa Base.Callable
+        _combine_process_callable(cs_i, optional_i, parentdf, gd,
+                                  seen_cols, trans_res, idx_agg, threads)
+    else
+        @assert cs_i isa Pair
+        if first(cs_i) isa Vector{Int} && isempty(first(cs_i)) &&
+           first(last(cs_i)) === groupindices
+            _combine_process_groupindices(cs_i, optional_i, parentdf, gd,
+                                          seen_cols, trans_res, idx_agg[])
+        elseif first(cs_i) isa Vector{Int} && isempty(first(cs_i)) &&
+               first(last(cs_i)) === proprow
+            _combine_process_proprow(cs_i, optional_i, parentdf, gd,
+                                     seen_cols, trans_res, idx_agg[])
+        else
+            _combine_process_pair(cs_i, optional_i, parentdf, gd,
+                                  seen_cols, trans_res, idx_agg, threads)
+        end
+    end
+end
+
 Base.@nospecializeinfer function _combine(gd::GroupedDataFrame,
                   @nospecialize(cs_norm::Tuple), optional_transform::Vector{Bool},
                   copycols::Bool, keeprows::Bool, renamecols::Bool,
@@ -659,37 +708,8 @@ Base.@nospecializeinfer function _combine(gd::GroupedDataFrame,
     #   a lock ensures others wait for it to complete
     # - once all tasks are done, they need sequential postprocessing
     #   since their order affects that of columns
-    for i in eachindex(cs_norm, optional_transform, tasks)
-        cs_i = cs_norm[i]
-        optional_i = optional_transform[i]
-        tasks[i] = @spawn_or_run_task threads if length(gd) > 0 && isagg(cs_i, gd)
-            _combine_process_agg(cs_i, optional_i, parentdf, gd,
-                                 seen_cols, trans_res, idx_agg[])
-        elseif keeprows && cs_i isa Pair && first(last(cs_i)) === identity &&
-               !(first(cs_i) isa AsTable) && (last(last(cs_i)) isa Symbol)
-            # this is a fast path used when
-            # we pass a column or rename a column in select or transform
-            _combine_process_noop(cs_i, optional_i, parentdf,
-                                  seen_cols, trans_res, idx_keeprows, copycols)
-        elseif cs_i isa Base.Callable
-            _combine_process_callable(cs_i, optional_i, parentdf, gd,
-                                      seen_cols, trans_res, idx_agg, threads)
-        else
-            @assert cs_i isa Pair
-            if first(cs_i) isa Vector{Int} && isempty(first(cs_i)) &&
-               first(last(cs_i)) === groupindices
-                _combine_process_groupindices(cs_i, optional_i, parentdf, gd,
-                                              seen_cols, trans_res, idx_agg[])
-            elseif first(cs_i) isa Vector{Int} && isempty(first(cs_i)) &&
-                   first(last(cs_i)) === proprow
-                _combine_process_proprow(cs_i, optional_i, parentdf, gd,
-                                         seen_cols, trans_res, idx_agg[])
-            else
-                _combine_process_pair(cs_i, optional_i, parentdf, gd,
-                                      seen_cols, trans_res, idx_agg, threads)
-            end
-        end
-    end
+    _spawn_specs!(tasks, 1, cs_norm, optional_transform, parentdf, gd, seen_cols, trans_res,
+                  idx_agg, idx_keeprows, keeprows, copycols, threads)
     # Workaround JuliaLang/julia#38931:
     # we want to preserve the exception type thrown in user code,
     # and print the backtrace corresponding to it
