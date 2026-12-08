@@ -26,7 +26,7 @@
 #   • integer spellings that fit Int128 stay exact, including initially-wide
 #     and grouped columns
 #
-using Tables, Unicode, Mmap, PooledArrays, CodecZlib, Downloads
+using Tables, Unicode, Mmap, PooledArrays, CodecZlib
 
 # No pooling unless asked: dictionary encoding costs a pass over every text
 # column, and most consumers do not need it. `pool=(0.2, 500)` enables the
@@ -168,12 +168,17 @@ function _joinprefetch!(tasks::Vector{Task})
     return nothing
 end
 
+# forks (W-191): reading a URL is the extension `CSVDownloadsExt`, loaded with the Downloads standard library, as a
+# Rust crate's optional feature: a program that reads files compiles no networking code (its trimmed binary has none)
+_download(url::AbstractString) = throw(ArgumentError(
+    "reading an http(s) URL needs the Downloads standard library: `using Downloads` loads CSV's extension for it"))
+
 function resolvesource(s::AbstractString; buffer_in_memory::Bool=false, prefetch::Bool=true,
                        workers::Union{Nothing, Vector{Task}}=nothing)
-    # a URL: fetch to a temporary file with the Downloads stdlib, then
+    # a URL: fetch to a temporary file with the Downloads stdlib (the extension CSVDownloadsExt), then
     # resolve that path exactly like any other (magic-byte gzip, mmap, ...)
     if startswith(s, r"^https?://")
-        path = Downloads.download(String(s))
+        path = _download(String(s))::String
         try
             return resolvesource(path; buffer_in_memory=true, prefetch)   # temp file: read, don't map
         finally
