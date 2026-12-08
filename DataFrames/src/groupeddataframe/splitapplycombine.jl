@@ -610,7 +610,10 @@ end
 
 # forks (W-191): one task per spec, each spec at its own type: a recursion over the specs' tuple, as Polars
 # keeps a typed expression per spec. A session infers it once (`@nospecializeinfer`); a build at each spec's type.
-_spawn_specs!(tasks::Vector{Task}, i::Int, cs::Tuple{}, optional_transform::Vector{Bool}, args...) = tasks
+_spawn_specs!(tasks::Vector{Task}, i::Int, cs::Tuple{}, optional_transform::Vector{Bool},
+              parentdf::AbstractDataFrame, gd::GroupedDataFrame, seen_cols::Dict{Symbol, Tuple{Bool, Int}},
+              trans_res::Vector{TransformationResult}, idx_agg::Ref{Vector{Int}}, idx_keeprows::Vector{Int},
+              keeprows::Bool, copycols::Bool, threads::Bool) = tasks
 Base.@nospecializeinfer function _spawn_specs!(tasks::Vector{Task}, i::Int, @nospecialize(cs::Tuple),
                                                optional_transform::Vector{Bool}, parentdf::AbstractDataFrame,
                                                gd::GroupedDataFrame, seen_cols::Dict{Symbol, Tuple{Bool, Int}},
