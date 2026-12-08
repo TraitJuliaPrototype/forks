@@ -1339,7 +1339,7 @@ function _requestedstrings(plan::ColumnPlan, sources=plan.sources)
 end
 # a requested string type as a value of `TextType` (W-191): a type the reader converts into is a member
 _texttype(::Nothing) = nothing
-_texttype(S::Type) = S isa TextType ? S :
+_texttype(S::Type)::TextType = S isa TextType ? S :
     throw(ArgumentError("string type $S is not one the reader converts into: CSV converts into " *
                         "String, Symbol and DataString, and the types an extension declares a " *
                         "`CSV.TextType` (InlineStrings' with InlineStrings loaded)"))
@@ -2015,8 +2015,8 @@ end
 # pool the table's DataString columns per `specs` (one per output column),
 # in parallel across columns
 function _poolcolumns(t::ParsedTable, specs::AbstractVector; tasklimit::Int=Threads.nthreads())
-    js = [j for (j, c) in enumerate(t.columns)
-          if c isa DataStringVector && j <= length(specs) && specs[j] !== nothing]
+    js = Int[j for j in eachindex(t.columns)
+             if t.columns[j] isa DataStringVector && j <= length(specs) && specs[j] !== nothing]
     isempty(js) && return t
     cols = copy(t.columns)   # (a copy, not a splat: a splat's arity is known only when it runs)
     pooled = Vector{Union{Nothing, Column}}(nothing, length(js))   # (a column or none: W-191)

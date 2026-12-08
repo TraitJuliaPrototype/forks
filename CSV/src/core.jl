@@ -2421,8 +2421,14 @@ function _normalizetypemap(typemap)
     return isempty(tm) ? nothing : tm
 end
 
-_maptype(tm, T) = tm === nothing || T === Missing ? T : get(tm, T, T)
-@inline function _promotemapped(tm, current::Type, detected::Type)
+# a column's sampled cell types, each `Missing` until a cell is seen (W-191: values of `CellType`)
+_missingtypes(n::Int) = fill!(Vector{CellType}(undef, n), Missing)
+# a type the reader holds as a column's cell type: a value of `CellType`, checked where it enters (W-191)
+_celltype(T::Type)::CellType = T isa CellType ? T : throw(ArgumentError(
+    "column type $T is not a cell type the reader knows: declare it with " *
+    "`@implement CSV.CellTypes.CellType Type{$T} begin cellname(T) = :$T end`"))
+_maptype(tm, T::CellType)::CellType = tm === nothing || T === Missing ? T : _celltype(get(tm, T, T))
+@inline function _promotemapped(tm, current::CellType, detected::CellType)::CellType
     joined = promote_kernel(current, detected)
     # A mapped result is already the selected parse type. Do not map it again
     # when a later result keeps the same type.
@@ -2437,7 +2443,7 @@ _copts(colopts, opts, j::Int) = colopts === nothing ? opts : @inbounds colopts[j
 
 const _TS_NS = Timestamp{Dates.Nanosecond}
 const _TS_US = Timestamp{Dates.Microsecond}
-promote_kernel(a::Type, b::Type) =
+promote_kernel(a::CellType, b::CellType)::CellType =
     a === b          ? a :
     a === Missing    ? b :
     b === Missing    ? a :
@@ -2452,7 +2458,7 @@ promote_kernel(a::Type, b::Type) =
 # Detect the type of one field. Detection and value parsing use the same Parsers
 # functions on the same content bytes. A type conflict therefore always changes
 # the column to a type that can accept both field forms.
-function detecttype(buf::Vector{UInt8}, pos::Int, len::Int, opts::ValueOpts)
+function detecttype(buf::Vector{UInt8}, pos::Int, len::Int, opts::ValueOpts)::CellType
     len == 0 && return Missing
     cpos, clen, esc, st = cellcontent(buf, pos, len, opts)
     st == CELL_MISSING && return Missing
@@ -2465,7 +2471,7 @@ function detecttype(buf::Vector{UInt8}, pos::Int, len::Int, opts::ValueOpts)
     return _detectcontent(buf, cpos, clen, opts)
 end
 
-function _detectcontent(buf::Vector{UInt8}, cpos::Int, clen::Int, opts::ValueOpts)
+function _detectcontent(buf::Vector{UInt8}, cpos::Int, clen::Int, opts::ValueOpts)::CellType
     cpos, cj = _trimblanks(buf, cpos, cpos + clen - 1)
     cpos > cj && return String              # blanks only: a present string
     if opts.groupmark != 0x00
@@ -3252,8 +3258,8 @@ function sampletypes(buf::Vector{UInt8}, chunks::Vector{ChunkIndex}, ncols::Int,
     total = sum(nrows, chunks; init=0)
     # rows past `limit` are never output: they must not seed union finals
     maxrows === nothing || (total = min(total, maxrows))
-    total == 0 && return fill(Missing, ncols)
-    types = fill(Missing, ncols)
+    total == 0 && return _missingtypes(ncols)
+    types = _missingtypes(ncols)
     count = min(total, nsample)
     for k in 1:count
         # Exact integer interpolation includes both ends without duplicates.
@@ -3288,7 +3294,7 @@ function sampletypesrows(buf::Vector{UInt8}, chunks::Vector{ChunkIndex}, rowbase
                          selected::Union{Nothing, Vector{Bool}}; nsample::Int=128,
                          sawmissing::Union{Nothing, Vector{Bool}}=nothing,
                          colopts::Union{Nothing, Vector{ValueOpts}}=nothing)
-    types = fill(Missing, ncols)
+    types = _missingtypes(ncols)
     total = length(qrows)
     total == 0 && return types
     count = min(total, nsample)
@@ -3844,7 +3850,7 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
 
     # -- select initial column types ------------------------------------------
     seed = Union{Nothing, CellType}[d.parsetype for d in plan.columns]
-    userprovided = [d.parsetype !== nothing for d in plan.columns]
+    userprovided = Bool[d.parsetype !== nothing for d in plan.columns]
     wantmissing = [d.declaredmissing for d in plan.columns]
     # typed columns whose sample shows a missing cell get union-direct finals
     # (the parse writes Vector{Union{T,Missing}} in place; conversion is never
@@ -3883,7 +3889,7 @@ function _parse(buf::Vector{UInt8}, d::Dialect, baseopts::ValueOpts, sc::Symbol,
     # `promo` register with an immediate hot re-parse on conflict. The unmasked
     # driver writes final columns directly; the masked driver stages and
     # stitches compactly.
-    promo = CellType[T for T in seed]
+    promo = CellType[something(T) for T in seed]   # every selected column seeded, the others Missing
     promolock = ReentrantLock()
     segments = Vector{Vector{Any}}(undef, nch)
     segtypes = Vector{Vector{CellType}}(undef, nch)
@@ -4277,7 +4283,7 @@ function directwave!(cols, chunks, buf::Vector{UInt8}, d::Dialect, opts::ValueOp
             if segtypes[k][j] === Missing
                 lo = rowbases[k] + 1
                 hi = rowbases[k] + min(nrows(chunks[k]), rl(k))
-                hi >= lo && _fillslice!(finals[j], lo, hi)
+                hi >= lo && _fillinto!(final[j], finals[j], lo, hi)
             else
                 redirect!(chunks, final, finals, segtypes, pendingproblems, buf,
                           opts, userprovided, k, j, rowbases[k], rl(k), colopts)
@@ -4363,9 +4369,8 @@ function directchunk!(ci::ChunkIndex, buf::Vector{UInt8}, d::Dialect, opts::Valu
                 segs[j] = isempty(chunkcol.extra) ? nothing : chunkcol
             else
                 segs[j] = nothing
-                hi >= lo && _fillslice!(dest, lo, hi)
-                conflict = parsecolchunk!(dest, buf, ci, j, rowbase, _copts(colopts, opts, j),
-                                          userprovided[j], log, 0, nothing, 0, reportlimit)
+                conflict = _parseinto!(T, dest, lo, hi, buf, ci, j, rowbase, _copts(colopts, opts, j),
+                                       userprovided[j]::Bool, log, reportlimit)
             end
             if conflict == 0
                 st[j] = T
@@ -4402,8 +4407,8 @@ function redirect!(chunks, final, finals, segtypes,
     log = ProblemLog(pendingproblems.limit)
     hi = rowbase + min(nrows(ci), reportlimit)
     dest = finals[j]
-    hi > rowbase && _fillslice!(dest, rowbase + 1, hi)
     if dest isa StringColumn
+        hi > rowbase && _fillslice!(dest, rowbase + 1, hi)
         # several stale chunks re-parse at once: each owns its bytes privately
         # under its chunk slot, sized by the direct wave's fold
         chunkcol = StringColumn(dest.payloads, dest.e, dest.cq, 1 + k)
@@ -4415,8 +4420,8 @@ function redirect!(chunks, final, finals, segtypes,
             dest.adopted[k] = chunkcol.extra
         end
     else
-        conflict = parsecolchunk!(dest, buf, ci, j, rowbase, _copts(colopts, opts, j),
-                                  userprovided[j], log, 0, nothing, 0, reportlimit)
+        conflict = _parseinto!(final[j], dest, rowbase + 1, hi, buf, ci, j, rowbase,
+                               _copts(colopts, opts, j), userprovided[j]::Bool, log, reportlimit)
     end
     conflict == 0 || error("internal error: re-parse under the joined type conflicted")
     segtypes[k][j] = final[j]
@@ -4483,6 +4488,20 @@ function _stitchinto!(::Type{T}, cols::Vector{Column}, segments, segtypes, j::In
     cols[j] = stitchcolumn(T, segments, segtypes, j, chunkrows, rowbases, ndata, buf, e, cq, mask, inbases;
                            tasklimit=budget)
     return nothing
+end
+# forks (W-191): a final's buffer follows from its column's cell type (`_allocdirect`): a typed or union buffer at
+# `T`, a string buffer at `String`. Each call on a final opens the type first, as `_finalizeinto!` does.
+function _fillinto!(::Type{T}, dest, lo::Int, hi::Int) where {T}
+    T === Missing && return nothing
+    T === String && return _fillslice!(dest::StringColumn, lo, hi)
+    return _fillslice!(dest::Union{TypedColumn{T}, UnionColumn{T}}, lo, hi)
+end
+function _parseinto!(::Type{T}, dest, lo::Int, hi::Int, buf::Vector{UInt8}, ci::ChunkIndex, j::Int,
+                     rowbase::Int, opts::ValueOpts, userprovided::Bool, log::ProblemLog,
+                     reportlimit::Int)::Int where {T}
+    d = dest::Union{TypedColumn{T}, UnionColumn{T}}
+    hi >= lo && _fillslice!(d, lo, hi)
+    return parsecolchunk!(d, buf, ci, j, rowbase, opts, userprovided, log, 0, nothing, 0, reportlimit)
 end
 function _finalizeinto!(::Type{T}, cols::Vector{Column}, finals, j::Int, ndata::Int, budget::Int) where {T}
     cols[j] = T === Missing ? fill(missing, ndata) :
