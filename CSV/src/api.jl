@@ -1368,18 +1368,21 @@ function _finishstrings(t::ParsedTable, stringtype::Type, requests; tasklimit::I
     _conversionforeach(convertone, jobs, parallelcolumns ? tasklimit : 1)
     return ParsedTable(t.names, cols, t.nrows, t.problems, t.droppedproblems)
 end
-# One column's conversion to the string type `S`: code chosen by the type value (a member of `TextType`), then by
-# the column, each conversion stored at its own type in a barrier compiled per column type (W-191).
-# (the type value opened first, by a method at its own type, then the column: one split each, not their product)
-_convertstrings!(::Type{S}, cols::Vector{Column}, j::Int, budget::Int) where {S} =
+# One column's conversion to the string type `S` (a member of `TextType`), each conversion stored at its own type
+# (W-191). The column opened first, as its wrapper: one split over the column types; a text column (pooled, or the
+# parsed strings) then takes the string type, a second split over the string types for those columns only, not for
+# every column type.
+_convertstrings!(S::TextType, cols::Vector{Column}, j::Int, budget::Int) =
     _convertinto!(cols, j, compiled_for(cols[j]), S, budget)
-function _convertinto!(cols::Vector{Column}, j::Int, c::Column, ::Type{S}, budget::Int) where {S}
-    v = unwrap(c)
-    if v isa PooledColumn
-        cols[j] = _topooledarray(v, S === DataString ? String : S)
-    elseif v isa DataStringVector
-        cols[j] = _materializecolumn(S, v, budget)
-    end
+_convertinto!(cols::Vector{Column}, j::Int, c::Column, S::TextType, budget::Int) =
+    _convertsource!(cols, j, unwrap(c), S, budget)
+_convertsource!(cols::Vector{Column}, j::Int, v::AbstractVector, S::TextType, budget::Int) = nothing
+function _convertsource!(cols::Vector{Column}, j::Int, v::PooledColumn, S::TextType, budget::Int)
+    cols[j] = _topooledarray(v, S === DataString ? String : S)
+    return nothing
+end
+function _convertsource!(cols::Vector{Column}, j::Int, v::DataStringVector, S::TextType, budget::Int)
+    cols[j] = _materializecolumn(S, v, budget)
     return nothing
 end
 
@@ -2092,15 +2095,21 @@ function _narrowtypes(t::ParsedTable, plan::ColumnPlan, chunks, maxproblems::Int
     return ParsedTable(t.names, cols, t.nrows, log.items, log.dropped), log.first
 end
 
-# The requested type opened first, by a method at its own type, then the column, as its wrapper: one split
-# each, not their product; the narrowed column stored at its own type (W-191).
-_narrowinto!(::Type{T}, cols::Vector{Column}, o::Int, j::Int, chunks, log::ProblemLog, problemrowbase::Int,
-             sourcerows) where {T} =
+# The column opened first, as its wrapper: one split over the column types; a numeric column the parser read a
+# narrow request as (Int64, Int128, Float64, with or without `missing`) then takes the requested type, a second split
+# over the cell types for those six columns only, not for every column type (W-191)
+_narrowinto!(T::CellType, cols::Vector{Column}, o::Int, j::Int, chunks, log::ProblemLog, problemrowbase::Int,
+             sourcerows) =
     _narrowcolumninto!(cols, o, compiled_for(cols[o]), T, j, chunks, log, problemrowbase, sourcerows)
-function _narrowcolumninto!(cols::Vector{Column}, o::Int, c::Column, ::Type{T}, j::Int, chunks, log::ProblemLog,
-                            problemrowbase::Int, sourcerows) where {T}
-    v = unwrap(c)
-    Base.nonmissingtype(eltype(v)) in (Int64, Int128, Float64) || return nothing
+_narrowcolumninto!(cols::Vector{Column}, o::Int, c::Column, T::CellType, j::Int, chunks, log::ProblemLog,
+                   problemrowbase::Int, sourcerows) =
+    _narrowsource!(cols, o, unwrap(c), T, j, chunks, log, problemrowbase, sourcerows)
+_narrowsource!(cols::Vector{Column}, o::Int, v::AbstractVector, T::CellType, j::Int, chunks, log::ProblemLog,
+               problemrowbase::Int, sourcerows) = nothing
+function _narrowsource!(cols::Vector{Column}, o::Int,
+                        v::Union{Vector{Int64}, Vector{Int128}, Vector{Float64},
+                                 Vector{Union{Missing, Int64}}, Vector{Union{Missing, Int128}}, Vector{Union{Missing, Float64}}},
+                        T::CellType, j::Int, chunks, log::ProblemLog, problemrowbase::Int, sourcerows)
     cols[o] = _narrowcolumn(T, v, j, chunks, log, problemrowbase, sourcerows)
     return nothing
 end
