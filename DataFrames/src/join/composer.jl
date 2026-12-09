@@ -395,7 +395,7 @@ function _compose_joined_table(joiner::DataFrameJoiner, kind::Symbol, makeunique
     @assert col_idx == ncol(joiner.dfl_on) + 1
 
     if Threads.nthreads() > 1 && target_nrow >= 100_000 && length(cols) > col_idx
-        @sync begin
+        @_sync begin
             for col in eachcol(dfl_noon)
                 cols_i = left_idxs[col_idx]
                 @spawn _noon_compose_helper!(cols, _similar_left, cols_i,

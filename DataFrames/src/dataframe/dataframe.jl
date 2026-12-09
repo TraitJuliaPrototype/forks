@@ -223,7 +223,7 @@ mutable struct DataFrame <: AbstractDataFrame
         # we write into columns as we know that it is guaranteed
         # that it was freshly allocated in the outer constructor
         if copycols && len_local >= 100_000 && length(columns) > 1 && Threads.nthreads() > 1
-            @sync for i in eachindex(columns)
+            @_sync for i in eachindex(columns)
                 @spawn columns[i] = _preprocess_column(columns[i], len_local, copycols)
             end
         else
@@ -636,13 +636,13 @@ function _threaded_getindex(selected_rows::AbstractVector,
         if df_columns isa ColumnVectors && selected_rows isa AbstractVector{Int}
             # each column's own row selection (W-191: a column kept at its trait, `take` declared a column)
             tcols = Vector{Column}(undef, length(selected_columns))
-            @sync for i in eachindex(tcols)
+            @_sync for i in eachindex(tcols)
                 @spawn tcols[i] = Tables.ColumnCore.take(df_columns.cols[selected_columns[i]], selected_rows)
             end
             return DataFrame(tcols, idx, copycols=false)
         end
         new_columns = Vector{AbstractVector}(undef, length(selected_columns))
-        @sync for i in eachindex(new_columns)
+        @_sync for i in eachindex(new_columns)
             @spawn new_columns[i] = df_columns[selected_columns[i]][selected_rows]
         end
         return DataFrame(new_columns, idx, copycols=false)

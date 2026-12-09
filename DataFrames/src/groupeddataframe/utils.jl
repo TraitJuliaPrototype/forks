@@ -390,7 +390,7 @@ function row_group_slots!(cols::NTuple{N, AbstractVector},
             end
             refmap
         end
-        @sync for (seeni, range_chunk) in zip(seen_vec, range_chunks)
+        @_sync for (seeni, range_chunk) in zip(seen_vec, range_chunks)
             @spawn for i in range_chunk
                 @inbounds begin
                     local refs_i
@@ -414,7 +414,7 @@ function row_group_slots!(cols::NTuple{N, AbstractVector},
             end
         end
     else
-        @sync for (seeni, range_chunk) in zip(seen_vec, range_chunks)
+        @_sync for (seeni, range_chunk) in zip(seen_vec, range_chunks)
             @spawn for i in range_chunk
                 @inbounds begin
                     local refs_i

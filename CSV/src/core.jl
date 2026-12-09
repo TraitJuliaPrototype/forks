@@ -75,6 +75,37 @@ macro wkspawn(expr)
     end))
 end
 
+# forks (W-191): Base's `@sync` keeps its tasks in a `Channel{Any}` and waits on each as on any object, a call
+# a trimmed program cannot resolve. `@_sync` keeps the tasks `@spawn` hands it as tasks: Base's `@spawn` puts its
+# task into the `@sync` variable in scope, here a list of `Task`s. Its errors are `@sync`'s: a
+# `CompositeException` of each failed task's `TaskFailedException`.
+struct _TaskList
+    tasks::Vector{Task}
+end
+Base.put!(l::_TaskList, t::Task) = (push!(l.tasks, t); t)
+function _waitall(l::_TaskList)
+    failed = Any[]
+    for t in l.tasks
+        try
+            wait(t)
+        catch e
+            push!(failed, e)
+        end
+    end
+    isempty(failed) || throw(CompositeException(failed))
+    return nothing
+end
+macro _sync(block)
+    var = esc(Base.sync_varname)
+    quote
+        let $var = _TaskList(Task[])
+            v = $(esc(block))
+            _waitall($var)
+            v
+        end
+    end
+end
+
 # Parsers owns scalar value conversion. CSV owns rows, fields, quotes, missing
 # values, and column assembly.
 const _ISO_DATE_PATTERN = Parsers.compilepattern("yyyy-mm-dd")
@@ -3598,7 +3629,7 @@ function _taskforeach(f, items, tasklimit::Int, taskobserver=nothing)
         return nothing
     end
     next = Threads.Atomic{Int}(1)
-    @sync for _ in 1:workers
+    @_sync for _ in 1:workers
         @wkspawn begin
             started = false
             try
@@ -4632,7 +4663,7 @@ function _tounion(col::TypedColumn{T}, tasklimit::Int=1) where {T}
     nt = tasklimit
     if n > (1 << 17) && nt > 1
         parts = min(nt, 8)
-        @sync for c in 1:parts
+        @_sync for c in 1:parts
             lo = 1 + (c - 1) * n ÷ parts
             hi = c * n ÷ parts
             @wkspawn _tounionrange!(out, values, present, lo, hi)

@@ -1007,7 +1007,7 @@ julia> dropmissing(df, [:x, :y])
         cols_inds = BitSet(index(df)[cols])
 
         use_threads = Threads.nthreads() > 1 && ncol(df) > 1 && length(selected_rows) >= 100_000
-        @sync for (i, col) in enumerate(eachcol(df))
+        @_sync for (i, col) in enumerate(eachcol(df))
             @spawn_or_run use_threads if disallowmissing && (i in cols_inds) &&
                           (Missing <: eltype(col) && eltype(col) !== Any)
                 # Perform this path only if column eltype allows missing values

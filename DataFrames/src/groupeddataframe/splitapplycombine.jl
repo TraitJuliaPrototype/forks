@@ -791,7 +791,7 @@ Base.@nospecializeinfer function _combine(gd::GroupedDataFrame,
     # here first field in trans_res[i] is used to keep track how the column was generated
     # a correct index is stored in idx variable
 
-    @sync for i in eachindex(trans_res)
+    @_sync for i in eachindex(trans_res)
         let i=i
             @spawn_or_run threads reorder_cols!(trans_res, i, compiled_for(trans_res[i].col), trans_res[i].col_idx,
                                                 keeprows, idx_keeprows, gd)

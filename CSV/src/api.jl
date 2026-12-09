@@ -1647,15 +1647,17 @@ end
 function _transposedcolumn!(cols::Vector{Column}, j::Int, buf::Vector{UInt8}, ci, lr::Int, startf::Int, n::Int,
                             T0, opts, log::ProblemLog, col::Int, declaredmissing::Bool=false)
     nf = nfields(ci, lr)
-    Tv = CellType[T0 === nothing ? Missing : T0]
+    # (a variable typed by the trait: `CellType[x]` would pass the type value through a tuple, which holds it by its
+    # kind; open issue 270)
+    T::CellType = T0 === nothing ? Missing : T0
     if T0 === nothing
         for f in startf:min(nf, startf + n - 1)
             sp = fieldspan(ci, lr, f)
             sp === nothing && continue
-            Tv[1] = promote_kernel(Tv[1], detecttype(buf, sp[1], sp[2], opts))
+            T = promote_kernel(T, detecttype(buf, sp[1], sp[2], opts))
         end
     end
-    _transposedinto!(Tv[1], cols, j, buf, ci, lr, startf, n, T0 !== nothing, opts, log, col, declaredmissing)
+    _transposedinto!(T, cols, j, buf, ci, lr, startf, n, T0 !== nothing, opts, log, col, declaredmissing)
     return nothing
 end
 function _transposedinto!(::Type{T}, cols::Vector{Column}, j::Int, buf::Vector{UInt8}, ci, lr::Int, startf::Int,
@@ -2216,7 +2218,12 @@ end
 function _topooledarray(c::PooledColumn{ELT}, ::Type{S0}=String) where {ELT, S0}
     n = length(c.levels)
     lv = _levelvector(S0, c.levels, n)   # an abstract S0 (InlineString) resolves to a width here
-    S = eltype(lv)
+    # (forks, W-191: the pool is made at the level vector's own type, so the element type and the vector
+    # are known together where a build branches over the widths)
+    return _topooledarray(c, lv)
+end
+function _topooledarray(c::PooledColumn{ELT}, lv::Vector{S}) where {ELT, S}
+    n = length(lv)
     if !(Missing <: ELT)
         invpool = Dict{S, UInt32}(lv[i] => UInt32(i) for i in 1:n)
         return PooledArray(PooledArrays.RefArray(poolrefs(c)), invpool, lv)
@@ -2255,21 +2262,19 @@ end
 # --- the string-output hook -------------------------------------------------
 # `stringtype` names the element type string columns come out as. The core
 # knows DataString (the default; the parsed column as it is), String (bulk
-# materialization) and Symbol. forks: any other string type `S` is one whose
-# `Vector{S}` conforms to the trait `ColumnParsers.TextColumn`; the conversion
-# runs through the implementation's operations. CSVInlineStringsExt declares the
+# materialization) and Symbol. forks: any other string type `S` is, as a value, a
+# member of the trait `ColumnParsers.ConvertedText`; the conversion runs through
+# the implementation's operations. CSVInlineStringsExt declares the
 # implementations for InlineString (auto-width per column) and the fixed
 # String1..String255. Upstream's extension added methods to seven internal
 # functions here instead.
 _stringsink(::Type{DataString}) = true
 _stringsink(::Type{String}) = true
 _stringsink(::Type{Symbol}) = true   # `types=Symbol`: text converted once after parsing
-_stringsink(T::Type) = _istextsink(T)
-"Whether `S` is a string type and `Vector{S}` conforms to `ColumnParsers.TextColumn`: a string type an extension provides. (`S <: AbstractString` decides at compile time for every other type.)"
-_istextsink(S::Type) = S <: AbstractString && !(S isa Union) && S !== Union{} && (Vector{S} <: ColumnParsers.TextColumn)
-_istextsink(S) = false
-"An empty `Vector{S}`, the value that stands for string type `S` at the trait's operations."
-_textsink(::Type{S}) where {S} = S[]
+_stringsink(T::Type) = _isconvertedtext(T)
+"Whether `S` is a string type an extension provides: a member of `ColumnParsers.ConvertedText`."
+_isconvertedtext(S::Type) = S isa ColumnParsers.ConvertedText
+_isconvertedtext(S) = false
 "The length in bytes of the longest text value of `col` (0 if there is none)."
 function _maxtextlen(col::DataStringVector)
     m = 0
@@ -2291,10 +2296,10 @@ _checkstringtype(T) =
 # reconstruction, unsafe_string per cell (a per-cell String() broadcast would
 # take the generic AbstractString path).
 function _materializecolumn(::Type{S}, col::DataStringVector, tasklimit::Int) where {S}
-    _istextsink(S) || return _materializecolumn(S, col)
+    _isconvertedtext(S) || return _materializecolumn(S, col)
     # forks: a string type from an implementation: the column it settles to, filled cell by cell
     n = length(col)
-    out = ColumnParsers.textcolumn(_textsink(S), _maxtextlen(col), n, Missing <: eltype(col))
+    out = ColumnParsers.textcolumn(S, _maxtextlen(col), n, Missing <: eltype(col))
     out isa AbstractVector{<:Union{String, Missing}} && return _materializecolumn(String, col, tasklimit)
     ColumnParsers.filltext!(out, col, n)
     return out
@@ -2329,9 +2334,9 @@ _levelvector(::Type{String}, levels::DataStringVector, n::Int) =
     String[String(levels[i]) for i in 1:n]
 _levelvector(::Type{Symbol}, levels::DataStringVector, n::Int) =
     Symbol[Symbol(levels[i]) for i in 1:n]
-# forks: a string type from an implementation (`TextColumn`), its width settled by the levels
+# forks: a string type from an implementation (`ConvertedText`), its width settled by the levels
 function _levelvector(::Type{S}, levels::DataStringVector, n::Int) where {S}
-    out = ColumnParsers.textcolumn(_textsink(S), _maxtextlen(levels), n, false)
+    out = ColumnParsers.textcolumn(S, _maxtextlen(levels), n, false)
     out isa Vector{String} && return _levelvector(String, levels, n)
     ColumnParsers.filltext!(out, levels, n)
     return out
@@ -2672,7 +2677,7 @@ Tables.rows(r::Rows) = r
 Tables.columnnames(r::Rows) = names(r)
 Tables.schema(::Rows{NT}) where {NT} =
     Tables.Schema(fieldnames(NT), Tuple{map(_roweltype, fieldtypes(NT))...})
-_rowstringtype(T) = _istextsink(T) ? ColumnParsers.rowtexttype(_textsink(T)) : T   # forks: an implementation's row type
+_rowstringtype(T) = _isconvertedtext(T) ? ColumnParsers.rowtexttype(T) : T   # forks: an implementation's row type
 
 struct Row{NT <: NamedTuple, E} <: Tables.AbstractRow
     view::_IndexedRow
@@ -2755,7 +2760,7 @@ _rowcell(::Type{T}, v::_IndexedRow, j::Int, ::Val) where {T} = _typedvalue(T, v,
 _rowstring(::Type{String}, x::DataString) = String(x)
 _rowstring(::Type{DataString}, x::DataString) = x
 _rowstring(::Type{Symbol}, x::DataString) = Symbol(x)
-_rowstring(::Type{S}, x::DataString) where {S} = ColumnParsers.rowtext(_textsink(S), x)   # forks: an implementation's cell
+_rowstring(::Type{S}, x::DataString) where {S} = ColumnParsers.rowtext(S, x)   # forks: an implementation's cell
 # Inline the access wrappers so a literal column name or index reaches the
 # typed lookup above. This avoids dynamic dispatch and boxing on cell access.
 @inline function Tables.getcolumn(row::Row{NT}, nm::Symbol) where {NT}
@@ -3063,7 +3068,7 @@ end
 # pass saw, so every batch has the same element type. Extensions add methods.
 # forks: a string type from an implementation settles to the cell type of the column it gives
 _settledstringtype(::Type{S}, maxlen::Int) where {S} =
-    _istextsink(S) ? nonmissingtype(eltype(ColumnParsers.textcolumn(_textsink(S), maxlen, 0, false))) : S
+    _isconvertedtext(S) ? nonmissingtype(eltype(ColumnParsers.textcolumn(S, maxlen, 0, false))) : S
 function _settlestringrequests(plan::ColumnPlan, seedtypes::Vector{CellType},
                                maxlens::Vector{Int}, stringtype::Type)
     requests = _requestedstrings(plan)

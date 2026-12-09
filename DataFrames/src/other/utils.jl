@@ -215,6 +215,37 @@ macro spawn_for_chunks(basesize, ex)
     return _spawn_for_chunks_helper(ex.args[1], ex.args[2], basesize)
 end
 
+# forks (W-191): Base's `@sync` keeps its tasks in a `Channel{Any}` and waits on each as on any object, a call
+# a trimmed program cannot resolve. `@_sync` keeps the tasks `@spawn` hands it as tasks: Base's `@spawn` (and
+# `@spawn_or_run`) puts its task into the `@sync` variable in scope, here a list of `Task`s. Its errors are
+# `@sync`'s: a `CompositeException` of each failed task's `TaskFailedException`.
+struct _TaskList
+    tasks::Vector{Task}
+end
+Base.put!(l::_TaskList, t::Task) = (push!(l.tasks, t); t)
+function _waitall(l::_TaskList)
+    failed = Any[]
+    for t in l.tasks
+        try
+            wait(t)
+        catch e
+            push!(failed, e)
+        end
+    end
+    isempty(failed) || throw(CompositeException(failed))
+    return nothing
+end
+macro _sync(block)
+    var = esc(Base.sync_varname)
+    quote
+        let $var = _TaskList(Task[])
+            v = $(esc(block))
+            _waitall($var)
+            v
+        end
+    end
+end
+
 """
     @spawn_or_run_task threads expr
 

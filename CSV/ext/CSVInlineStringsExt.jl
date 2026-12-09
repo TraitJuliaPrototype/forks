@@ -10,10 +10,11 @@
 # rebuild from the payload words, views copy out of the retained buffer — one
 # pass, no intermediate Vector{String}.
 #
-# forks: the extension is a set of implementations. `Vector{S}`, for an InlineString
-# type `S` (with or without `Missing`, and the auto-width `InlineString` itself),
-# conforms to CSV's trait `ColumnParsers.TextColumn`, whose operations the
-# reader calls for any string type it does not know. Declaring an implementation
+# forks: the extension is a set of implementations. Each InlineString type `S` (and
+# the auto-width `InlineString` itself), as a value, is a member of CSV's trait
+# `ColumnParsers.ConvertedText`, whose operations the reader calls for any string
+# type it does not know; `Vector{S}` and `Vector{Union{S, Missing}}` of each width
+# are members of `ColumnParsers.TextColumn`, the columns they make. Declaring an implementation
 # adds a method to the implementation registry and no method to CSV's internal
 # functions, so loading InlineStrings invalidates none of the reader's compiled
 # code. Upstream's extension added methods to `_stringsink`,
@@ -23,18 +24,25 @@ module CSVInlineStringsExt
 
 using CSV, InlineStrings
 using TraitWorld: @implement
-using CSV.ColumnParsers: TextColumn
+using CSV.ColumnParsers: TextColumn, ConvertedText
 using CSV.CellTypes: CellType, TextType
 
 const _WIDTHS = (String1, String3, String7, String15, String31, String63, String127, String255)
 
 _capacity(::Type{T}) where {T <: InlineString} = sizeof(T) - 1
 
-# smallest InlineString type holding `n` bytes
+# smallest InlineString type holding `n` bytes (forks, W-191: each width named, so the result is the union of the
+# widths; read from the tuple `_WIDTHS`, it would be `DataType`, the kind a tuple holds a type value by; open
+# issue 270)
 function _fitwidth(n::Int)
-    for T in _WIDTHS
-        n <= _capacity(T) && return T
-    end
+    n <= 1 && return String1
+    n <= 3 && return String3
+    n <= 7 && return String7
+    n <= 15 && return String15
+    n <= 31 && return String31
+    n <= 63 && return String63
+    n <= 127 && return String127
+    n <= 255 && return String255
     throw(ArgumentError("value of $n bytes exceeds the InlineString maximum of 255"))
 end
 
@@ -82,18 +90,20 @@ _rowcell(::Type{T}, x::CSV.DataString) where {T <: InlineString} = _inl(T, x)
 _rowtype(::Type{InlineString}) = Union{InlineString, String}
 _rowtype(::Type{T}) where {T <: InlineString} = T
 
-# the implementations: `Vector{S}` and `Vector{Union{S, Missing}}` for each InlineString type `S`
-# and for the auto width `InlineString`
-for S in (_WIDTHS..., InlineString), V in (Vector{S}, Vector{Union{S, Missing}})
+# the columns: `Vector{S}` and `Vector{Union{S, Missing}}` for each InlineString width `S`
+for S in _WIDTHS, V in (Vector{S}, Vector{Union{S, Missing}})
     @eval @implement TextColumn $V begin
-        textcolumn(c, maxlen, n, withmissing) = _newcolumn(_settled($S, maxlen), n, withmissing)
         settext!(c, i, x) = (@inbounds c[i] = x === missing ? missing : _inl($S, x); nothing)
-        rowtexttype(c) = _rowtype($S)
-        rowtext(c, x) = _rowcell($S, x)
     end
 end
-# each InlineString type a string type the reader converts into, as a value (CSV's `TextType`)
+# each InlineString type, and the auto width `InlineString`, a string type the reader converts into through
+# these implementations, as a value (CSV's `ConvertedText` and `TextType`)
 for S in (_WIDTHS..., InlineString)
+    @eval @implement ConvertedText Type{$S} begin
+        textcolumn(S, maxlen, n, withmissing) = _newcolumn(_settled($S, maxlen), n, withmissing)
+        rowtexttype(S) = _rowtype($S)
+        rowtext(S, x) = _rowcell($S, x)
+    end
     @eval @implement TextType Type{$S} begin
         textname(S) = $(QuoteNode(Symbol(S)))
     end

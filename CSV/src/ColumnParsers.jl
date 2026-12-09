@@ -5,12 +5,12 @@
 #     `TypedColumn{T}`) and `Vector{Union{T, Missing}}` (a `UnionColumn{T}`). `parsecell!`
 #     parses one cell's bytes as `T` and stores it, or answers that it does not fit. The
 #     parse loop over a chunk (`parsecells!`) is a worker per key, written once.
-#   - `TextColumn{T}`: a column text cells are converted into after the parse, for a string
-#     type other than CSV's own (`DataString`, `String`, `Symbol`). `Vector{S}` conforms
-#     for each such string type `S`; InlineStrings' types conform in `CSVInlineStringsExt`.
-#     An implementation is a method of the implementation registry: declaring one adds no method
-#     to CSV's internal functions, so it invalidates none of the reader's compiled code.
-#     CSV.jl's extension added methods to seven internal functions instead.
+#   - `ConvertedText`: a string type other than CSV's own (`DataString`, `String`, `Symbol`), as a
+#     value, whose text cells the reader converts through the type's implementation after the parse;
+#     `TextColumn{T}`: the column they are converted into. InlineStrings' types join both in
+#     `CSVInlineStringsExt`. An implementation is a method of the implementation registry: declaring
+#     one adds no method to CSV's internal functions, so it invalidates none of the reader's compiled
+#     code. CSV.jl's extension added methods to seven internal functions instead.
 # The reader's entry is bounded by `CSVSource`, what it reads from, so the read runs in a
 # worker compiled per source type. `CSV.File` conforms to Tables' `TableSource`.
 module ColumnParsers
@@ -21,7 +21,7 @@ using ..CellTypes: CellType, TextType
 import ..CellTypes: cellname, cellparser, textname
 const _CSV = parentmodule(@__MODULE__)
 export CSVSource, rawsource, readfile, CSVColumn, parsecell!, parsecells!,
-       TextColumn, textcolumn, settext!, rowtexttype, rowtext, filltext!, TextType, textname
+       ConvertedText, TextColumn, textcolumn, settext!, rowtexttype, rowtext, filltext!, TextType, textname
 
 "What the reader reads: a path, an `IO`, or bytes; `rawsource` is the value itself."
 @trait CSVSource begin
@@ -120,21 +120,26 @@ end
 # --- text cells ----------------------------------------------------------------------------------
 
 """
-A column text cells are converted into, for a string type other than CSV's own.
-`Vector{S}` conforms for a string type `S`:
-- `textcolumn(c, maxlen, n, withmissing)`: a new column of `n` undefined cells for text whose
-  longest value has `maxlen` bytes (`Vector{S′}`, or `Vector{Union{S′, Missing}}` with
-  `withmissing`); `S′` is `S`, or a type `S` settles to (`InlineString` picks the narrowest
-  width, or `String` past its limit);
-- `settext!(c, i, x)`: store text `x` (a `DataString`, or `missing`) in row `i`;
-- `rowtexttype(c)`, `rowtext(c, x)`: the type of a text cell read row by row, and the cell.
+A string type the reader converts text cells into through the type's own implementation, as a value: a string
+type other than CSV's own (`DataString`, `String`, `Symbol`). The choice is the type's, so it is an operation of
+the type value, which a closed build splits over the string types the program has.
+- `textcolumn(S, maxlen, n, withmissing)`: a new column of `n` undefined cells for text whose longest value has
+  `maxlen` bytes (`Vector{S′}`, or `Vector{Union{S′, Missing}}` with `withmissing`); `S′` is `S`, or a type `S`
+  settles to (`InlineString` picks the narrowest width, or `String` past its limit);
+- `rowtexttype(S)`, `rowtext(S, x)`: the type of a text cell read row by row, and the cell.
+"""
+@trait ConvertedText begin
+    textcolumn(S::ConvertedText, maxlen::Int, n::Int, withmissing::Bool)::Column
+    rowtexttype(S::ConvertedText)::Type
+    rowtext(S::ConvertedText, x::_CSV.DataString)::AbstractString
+end
+"""
+A column text cells are converted into (one `textcolumn` makes): `settext!(c, i, x)` stores text `x` (a
+`DataString`, or `missing`) in row `i`.
 """
 @trait TextColumn{T} <: Column{T} begin
     T = eltype(Self)
-    textcolumn(c::TextColumn, maxlen::Int, n::Int, withmissing::Bool)::Column
     settext!(c::TextColumn, i::Int, x::Union{Missing, _CSV.DataString})::Nothing
-    rowtexttype(c::TextColumn)::Type
-    rowtext(c::TextColumn, x::_CSV.DataString)::AbstractString
 end
 
 @implement TextType Type{String} begin
