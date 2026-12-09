@@ -107,6 +107,10 @@ for S in (_WIDTHS..., InlineString)
     @eval @implement TextType Type{$S} begin
         textname(S) = $(QuoteNode(Symbol(S)))
     end
+end
+# each width a cell type, the element type of a column the reader makes (CSV's `CellType`). The auto width
+# `InlineString` is a request that settles to a width per column (`_settled`), never a column's cell type.
+for S in _WIDTHS
     @eval @implement CellType Type{$S} begin
         cellname(S) = $(QuoteNode(Symbol(S)))
     end

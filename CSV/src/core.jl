@@ -3344,10 +3344,12 @@ end
 # A column request records the user's type intent for one source column.
 # `parsetype` is the type used by the scalar parser. `resulttype` is set only
 # for an explicit string output type or a checked numeric conversion.
-# (the types are values of `CellType`, W-191: code they choose is split over the reader's cell types in a build)
+# (the types are values of traits, W-191: code they choose is split over the reader's cell types in a build. A
+# result type is a cell type, or a string type the text converts into, `TextType`: the auto width `InlineString`
+# is a requested string type, never a column's cell type)
 struct ColumnDecision
     parsetype::Union{Nothing, CellType}
-    resulttype::Union{Nothing, CellType}
+    resulttype::Union{Nothing, CellType, TextType}
     declaredmissing::Bool
 end
 

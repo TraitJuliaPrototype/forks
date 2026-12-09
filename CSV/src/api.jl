@@ -2081,8 +2081,11 @@ function _narrowtypes(t::ParsedTable, plan::ColumnPlan, chunks, maxproblems::Int
     end
     log.dropped += t.droppedproblems
     for (o, j) in enumerate(plan.sources)
+        # a checked numeric conversion, into a cell type; a requested string type converts elsewhere
+        # (`_finishstrings`), and its text column has nothing to narrow
+        _hasstringrequest(plan.columns[j]) && continue
         T = plan.columns[j].resulttype
-        T === nothing && continue
+        T isa CellType || continue
         _narrowinto!(T, cols, o, j, chunks, log, problemrowbase, sourcerows)
     end
     sortproblems!(log)
@@ -2268,10 +2271,9 @@ end
 # implementations for InlineString (auto-width per column) and the fixed
 # String1..String255. Upstream's extension added methods to seven internal
 # functions here instead.
-_stringsink(::Type{DataString}) = true
-_stringsink(::Type{String}) = true
-_stringsink(::Type{Symbol}) = true   # `types=Symbol`: text converted once after parsing
-_stringsink(T::Type) = _isconvertedtext(T)
+# A string type the reader converts into is a member of `TextType` (W-191): DataString, String and Symbol (`types=Symbol`:
+# text converted once after parsing) are CSV's own; an extension's or a user's joins by its declaration.
+_stringsink(T::Type) = T isa TextType
 "Whether `S` is a string type an extension provides: a member of `ColumnParsers.ConvertedText`."
 _isconvertedtext(S::Type) = S isa ColumnParsers.ConvertedText
 _isconvertedtext(S) = false

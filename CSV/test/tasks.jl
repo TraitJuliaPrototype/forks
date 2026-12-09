@@ -6,7 +6,11 @@ struct TaskTestString <: AbstractString
     value::String
 end
 Base.String(s::TaskTestString) = s.value
-CSV._stringsink(::Type{TaskTestString}) = true
+# a string type the reader converts into joins `TextType` (forks, W-191)
+using TraitWorld: @implement
+@implement CSV.CellTypes.TextType Type{TaskTestString} begin
+    textname(S) = :TaskTestString
+end
 const CONVERSION_LOCK = ReentrantLock()
 const CONVERSION_ACTIVE = Ref(0)
 const CONVERSION_PEAK = Ref(0)
