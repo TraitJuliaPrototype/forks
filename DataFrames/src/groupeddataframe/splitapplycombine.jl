@@ -563,7 +563,11 @@ Base.@nospecializeinfer function _combine_process_pair(@nospecialize(cs_i),
     source_cols, (fun, out_col_name) = cs_i
 
     if source_cols isa Int
-        incols = (parentdf[!, source_cols],)
+        # forks (W-191): one input column is opened at its own type first, as Polars computes an aggregation's
+        # output type from its input column's: the spec's work and the column of its results compile per
+        # column type, so a build counts the result column's type, not every vector the program holds
+        return _combine_pair_onecolumn(compiled_for(_dcolumn(parentdf, source_cols)), fun, out_col_name,
+                                       source_cols, optional_i, gd, seen_cols, trans_res, idx_agg, threads)
     elseif source_cols isa AsTable
         incols = Tables.columntable(select(parentdf,
                                            source_cols.cols,
@@ -573,6 +577,24 @@ Base.@nospecializeinfer function _combine_process_pair(@nospecialize(cs_i),
         incols = ntuple(i -> parentdf[!, source_cols[i]], length(source_cols))
     end
 
+    return _combine_pair_incols(fun, out_col_name, source_cols, incols, optional_i, gd, seen_cols, trans_res,
+                                idx_agg, threads)
+end
+
+function _combine_pair_onecolumn(wcol, @nospecialize(fun), @nospecialize(out_col_name), source_cols::Int,
+                                 optional_i::Bool, gd::GroupedDataFrame, seen_cols::Dict{Symbol, Tuple{Bool, Int}},
+                                 trans_res::Vector{TransformationResult}, idx_agg::Ref{Vector{Int}},
+                                 threads::Bool)
+    return _combine_pair_incols(fun, out_col_name, source_cols, (unwrap(wcol),), optional_i, gd, seen_cols,
+                                trans_res, idx_agg, threads)
+end
+
+Base.@nospecializeinfer function _combine_pair_incols(@nospecialize(fun), @nospecialize(out_col_name),
+                                                      @nospecialize(source_cols), @nospecialize(incols),
+                                                      optional_i::Bool, gd::GroupedDataFrame,
+                                                      seen_cols::Dict{Symbol, Tuple{Bool, Int}},
+                                                      trans_res::Vector{TransformationResult},
+                                                      idx_agg::Ref{Vector{Int}}, threads::Bool)
     firstres = length(gd) > 0 ?
                do_call(fun, gd.idx, gd.starts, gd.ends, gd, incols, 1) :
                do_call(fun, Int[], 1:1, 0:0, gd, incols, 1)
